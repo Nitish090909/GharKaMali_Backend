@@ -107,6 +107,9 @@ const DEFAULT_MATRIX = {
     // Field-ops module holds gardener attendance & leave approvals.
     operations: ['view', 'manage'],
     payouts: ['view'],
+    // export (not view) on leads = the team performance report only:
+    // HR sees everyone's numbers without seeing the leads themselves.
+    leads: ['export'],
     // Generate branded offer letters from the four templates.
     offer_letters: ['view', 'manage', 'export'],
   },
@@ -133,7 +136,16 @@ async function getMatrix() {
   if (cache && Date.now() - cacheAt < CACHE_MS) return cache;
   try {
     const row = await SystemSetting.findOne({ where: { key: SETTING_KEY } });
-    cache = row && row.value ? sanitizeMatrix(JSON.parse(row.value)) : sanitizeMatrix(DEFAULT_MATRIX);
+    if (row && row.value) {
+      const parsed = JSON.parse(row.value) || {};
+      // A role added after the matrix was last saved (e.g. hr) starts from
+      // its baseline; a role the Super Admin explicitly saved — even as all
+      // unchecked — keeps exactly what was saved.
+      for (const role of PANEL_ROLES) if (!(role in parsed)) parsed[role] = DEFAULT_MATRIX[role] || {};
+      cache = sanitizeMatrix(parsed);
+    } else {
+      cache = sanitizeMatrix(DEFAULT_MATRIX);
+    }
   } catch (e) {
     console.error('[rbac] config read failed:', e.message);
     cache = cache || sanitizeMatrix(DEFAULT_MATRIX);
