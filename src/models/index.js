@@ -10,7 +10,7 @@ const User = sequelize.define('User', {
   password: { type: DataTypes.STRING(255) },
   // admin = Super Admin; supervisor = Operations; accounts/sales/business are
   // RBAC-governed panel roles (see services/rbac.service.js).
-  role: { type: DataTypes.ENUM('admin', 'supervisor', 'gardener', 'customer', 'accounts', 'sales', 'business'), defaultValue: 'customer' },
+  role: { type: DataTypes.ENUM('admin', 'supervisor', 'gardener', 'customer', 'accounts', 'sales', 'business', 'hr'), defaultValue: 'customer' },
   // Per-user RBAC overrides: { "module:action": true|false } on top of the role matrix.
   permissions: { type: DataTypes.JSON },
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true },

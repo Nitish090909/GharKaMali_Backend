@@ -9,9 +9,11 @@
 //                 already exist (zone/gardener scoping included) — the RBAC
 //                 guard does not restrict supervisors further, so nothing
 //                 operational regresses.
-//   accounts / sales → new panel roles. DEFAULT-DENY: they can only
+//   accounts / sales / hr → panel roles. DEFAULT-DENY: they can only
 //                 reach a module the matrix (or their per-user override)
-//                 grants. Baselines below mirror the requirement doc's matrix.
+//                 grants. Baselines below mirror the requirement doc's matrix;
+//                 hr's baseline covers people ops (staff attendance,
+//                 gardeners & supervisors, field attendance/leaves).
 //   business    → Business Manager. Super-Admin parity everywhere (settings
 //                 and audit included) EXCEPT accounts & roles: 'users' module
 //                 is view-only for them (see can()).
@@ -31,10 +33,12 @@
 const { SystemSetting } = require('../models');
 
 const SETTING_KEY = 'rbac_config';
-const PANEL_ROLES = ['accounts', 'sales', 'business'];           // RBAC-enforced
+const PANEL_ROLES = ['accounts', 'sales', 'business', 'hr'];     // RBAC-enforced
 const STAFF_ROLES = ['admin', 'supervisor', ...PANEL_ROLES];     // can open the panel
-// Hard rule from the doc: role administration, system settings and audit logs
-// are Super Admin territory no matter what the editable matrix says.
+// Supervisors never reach these (their access predates the matrix); for the
+// matrix-governed panel roles every module — these included — is grantable
+// from Team & Roles, so the Role permissions editor covers the whole panel.
+// None of them is granted to any role by default.
 const ADMIN_ONLY_MODULES = ['users', 'settings', 'audit'];
 
 const ACTIONS = ['view', 'manage', 'export'];
@@ -58,6 +62,7 @@ const MODULES = [
   { key: 'marketing',     label: 'Content & Marketing',       prefixes: ['blogs', 'cities', 'faqs', 'taglines', 'tags', 'contacts', 'notifications', 'reviews'] },
   { key: 'support',       label: 'Complaints & SLA',          prefixes: ['complaints', 'sla'] },
   { key: 'team_attendance', label: 'Staff Attendance',        prefixes: ['staff-attendance'] },
+  { key: 'offer_letters',  label: 'Offer Letters (HR)',       prefixes: ['offer-letters'] },
   { key: 'settings',      label: 'System Settings',           prefixes: ['settings', 'maintenance'] },
   { key: 'users',         label: 'Team, Roles & Permissions', prefixes: ['panel-users', 'rbac'] },
   { key: 'audit',         label: 'Audit Logs',                prefixes: ['audit-logs'] },
@@ -93,6 +98,18 @@ const DEFAULT_MATRIX = {
     payments: ['view'], invoices: ['view'], wallet: ['view'],
     shop: ['view'], pricing: ['view'], marketing: ['view'], support: ['view'],
   },
+  hr: {
+    dashboard: ['view'], analytics: ['view'],
+    // People ops: everyone's check-in/check-out records…
+    team_attendance: ['view', 'manage', 'export'],
+    // …and the gardener & supervisor workforce (hire, edit, deactivate).
+    staff: ['view', 'manage', 'export'],
+    // Field-ops module holds gardener attendance & leave approvals.
+    operations: ['view', 'manage'],
+    payouts: ['view'],
+    // Generate branded offer letters from the four templates.
+    offer_letters: ['view', 'manage', 'export'],
+  },
 };
 
 // ── Config (SystemSetting, 30s cache) ───────────────────────────────────────
@@ -105,7 +122,6 @@ function sanitizeMatrix(input) {
     const src = (input && input[role]) || {};
     out[role] = {};
     for (const mod of MODULES) {
-      if (ADMIN_ONLY_MODULES.includes(mod.key)) continue; // never grantable
       const acts = Array.isArray(src[mod.key]) ? src[mod.key].filter((a) => ACTIONS.includes(a)) : [];
       if (acts.length) out[role][mod.key] = [...new Set(acts)];
     }
@@ -158,8 +174,10 @@ function can(user, module, action, matrix) {
     if (module === 'users') return action === 'view';
     return true;
   }
-  if (ADMIN_ONLY_MODULES.includes(module)) return false;
-  if (user.role === 'supervisor') return true; // governed by per-route authorize()
+  // Supervisors predate the matrix: full operational access, never admin-only
+  // territory. Matrix roles can be granted ANY module (users/settings/audit
+  // included) by the Super Admin from Team & Roles.
+  if (user.role === 'supervisor') return !ADMIN_ONLY_MODULES.includes(module);
   if (!PANEL_ROLES.includes(user.role)) return false;
   const o = parseOverrides(user);
   const key = `${module}:${action}`;

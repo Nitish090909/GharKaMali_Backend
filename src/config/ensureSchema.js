@@ -102,7 +102,7 @@ const STATEMENTS = [
    WHERE plant_rate_intervals IS NULL`,
   // RBAC panel roles (accounts/sales/business) + per-user permission overrides.
   // MODIFY is idempotent — re-running it with the same enum is a no-op.
-  "ALTER TABLE users MODIFY COLUMN role ENUM('admin','supervisor','gardener','customer','accounts','sales','business') DEFAULT 'customer'",
+  "ALTER TABLE users MODIFY COLUMN role ENUM('admin','supervisor','gardener','customer','accounts','sales','business','hr') DEFAULT 'customer'",
   'ALTER TABLE users ADD COLUMN permissions JSON NULL',
   // Leads: optional follow-up time ("call me tomorrow at 5 pm")
   'ALTER TABLE leads ADD COLUMN follow_up_time TIME NULL',

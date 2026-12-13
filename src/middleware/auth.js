@@ -20,14 +20,14 @@ const authenticate = async (req, res, next) => {
   }
 };
 
-// RBAC-governed panel roles (accounts/sales/business). The per-route role
+// RBAC-governed panel roles (accounts/sales/business/hr). The per-route role
 // lists below predate them: when the central RBAC guard (services/rbac.service
 // guard, mounted on /admin) has already approved the request's module for such
-// a user, an admin-level route lets them through. Admin-only territory stays
-// admin-only because the guard never approves the users/settings/audit modules
-// for accounts/sales — business managers are the exception: the guard gives
-// them Super-Admin parity everywhere except managing the users module.
-const RBAC_PANEL_ROLES = ['accounts', 'sales', 'business'];
+// a user, an admin-level route lets them through. What each role reaches is
+// decided entirely by the guard: the editable matrix for accounts/sales/hr
+// (every module is grantable there), and the hard parity branch for business
+// managers (everything except managing the users module).
+const RBAC_PANEL_ROLES = ['accounts', 'sales', 'business', 'hr'];
 
 const authorize = (...roles) => (req, res, next) => {
   if (roles.includes(req.user.role)) return next();

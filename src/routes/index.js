@@ -1472,7 +1472,7 @@ router.patch('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'),
         // Only real, active panel accounts can own a lead — no free-text names.
         const { User } = require('../models');
         const owner = await User.findOne({
-          where: { name, is_active: true, role: ['admin', 'supervisor', 'accounts', 'sales', 'business'] },
+          where: { name, is_active: true, role: rbac.STAFF_ROLES },
         });
         if (!owner) return res.status(400).json({ success: false, message: `No active panel account named "${name}"` });
       }
@@ -1745,7 +1745,7 @@ router.get('/admin/staff-attendance', authenticate, authorize('admin'), async (r
     });
     // Active panel accounts, so the page can show who has NOT checked in.
     const users = await User.findAll({
-      where: { is_active: true, role: ['admin', 'supervisor', 'accounts', 'sales', 'business'] },
+      where: { is_active: true, role: rbac.STAFF_ROLES },
       attributes: ['id', 'name', 'role'],
       order: [['name', 'ASC']],
     });
@@ -1791,6 +1791,47 @@ async function patchAttendance(req, res) {
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 }
 router.patch('/admin/staff-attendance/:id', authenticate, authorize('admin'), patchAttendance);
+
+// ───────────────────────────── Offer letters (HR) ───────────────────────────
+// Generates a branded offer-letter PDF from one of the four templates
+// (supervisor / sales / operations / intern) with the candidate details
+// filled in. Guarded by the 'offer_letters' RBAC module ('/download' suffix
+// makes it an export action); admin + business always pass, HR by baseline.
+router.get('/admin/offer-letters/templates', authenticate, authorize('admin'), (req, res) => {
+  const { TEMPLATES } = require('../services/offerLetter.service');
+  res.json({
+    success: true,
+    data: Object.entries(TEMPLATES).map(([key, t]) => ({
+      key, title: t.title,
+      default_salary: t.defaultSalary || null, default_pli: t.defaultPli || null,
+      default_stipend: t.defaultStipend || null,
+    })),
+  });
+});
+
+router.get('/admin/offer-letters/download', authenticate, authorize('admin'), (req, res) => {
+  try {
+    const { generateOfferLetter } = require('../services/offerLetter.service');
+    res.setHeader('Content-Type', 'application/pdf');
+    const q = req.query || {};
+    const params = {
+      template: q.template,
+      candidate_name: q.candidate_name, address1: q.address1, address2: q.address2,
+      letter_date: q.letter_date, joining_date: q.joining_date, completion_date: q.completion_date,
+      reporting_manager: q.reporting_manager,
+      monthly_salary: q.monthly_salary, pli: q.pli, stipend: q.stipend, duration_months: q.duration_months,
+    };
+    // The PDF is buffered through a PassThrough so the Content-Disposition
+    // header (which needs the derived filename) is set before bytes flow.
+    const { PassThrough } = require('stream');
+    const stream = new PassThrough();
+    const { filename } = generateOfferLetter(params, stream);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    stream.pipe(res);
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
 
 router.put('/admin/leads/config', authenticate, authorize('admin'), async (req, res) => {
   try {
