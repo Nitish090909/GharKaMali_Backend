@@ -1417,14 +1417,35 @@ router.put('/admin/blocked-dates', authenticate, authorize('admin'), async (req,
 
 // ── ADMIN: LEADS (synced from the marketing Google Sheet) ─────────────────────
 const leadsService = require('../services/leads.service');
+
+// Sales people see and work their leads only after checking in for the day
+// (admin-panel check-in button). Other roles are never gated.
+async function salesCheckinGate(req, res) {
+  if (req.user.role !== 'sales') return true;
+  const { StaffAttendance } = require('../models');
+  const today = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10); // IST
+  const row = await StaffAttendance.findOne({ where: { user_id: req.user.id, work_date: today } });
+  if (row && row.check_in) return true;
+  res.status(403).json({
+    success: false,
+    code: 'CHECKIN_REQUIRED',
+    message: 'Check in first — your leads unlock after you check in for the day.',
+  });
+  return false;
+}
+
 router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
   try {
+    if (!(await salesCheckinGate(req, res))) return;
     // Refresh from the sheet first (throttled to every 2 min; never blocks the
     // list on a sheet error — the panel shows the sync error instead).
     const sync = await leadsService.syncLeads({ force: req.query.sync === '1' });
     // Auto-assign any lead without a sales person (new from this sync, or
     // pre-existing). Never blocks the list on failure.
     await leadsService.assignUnassigned().catch((e) => console.error('[leads] assign failed:', e.message));
+    // After 11:30 AM IST, open leads held by sales people who haven't checked
+    // in are redistributed equally among those who have. Never blocks the list.
+    await leadsService.reassignLateCheckins().catch((e) => console.error('[leads] late-checkin sweep failed:', e.message));
     const { Lead } = require('../models');
     // Only the super admin and business managers see every lead; everyone else
     // sees just the leads assigned to them (matched on their panel account name).
@@ -1449,6 +1470,7 @@ router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), async
 });
 router.patch('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
   try {
+    if (!(await salesCheckinGate(req, res))) return;
     const { Lead } = require('../models');
     const lead = await Lead.findByPk(req.params.id);
     if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
@@ -1547,9 +1569,12 @@ router.get('/admin/leads/report', authenticate, authorize('admin'), async (req, 
       order: [['createdAt', 'ASC']],
       limit: 20000,
     });
-    // Per-person totals for the period.
+    // Per-person totals for the period. Automated moves (the 11:30 late
+    // check-in sweep logs as 'System') stay in the detail trail but never
+    // count toward anyone's performance numbers.
     const per = {};
     for (const a of activities) {
+      if (a.user_name === 'System') continue;
       const n = a.user_name || 'Unknown';
       const p = per[n] || (per[n] = { name: n, actions: 0, updates: 0, assigns: 0, lead_ids: new Set(), follow_ups_set: 0, statuses: {}, outcome_sets: {} });
       p.actions += 1;

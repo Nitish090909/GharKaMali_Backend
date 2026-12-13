@@ -458,10 +458,70 @@ async function assignUnassigned() {
   return { assigned };
 }
 
+// ── Late check-in sweep ──────────────────────────────────────────────────────
+// After 11:30 AM IST, open leads (not yet booked/completed/closed) held by
+// active sales people who have NOT checked in today are redistributed equally
+// (fewest-moved-first round robin) among the sales people who HAVE checked in.
+// Runs lazily from GET /admin/leads, throttled; repeat runs are harmless —
+// once someone checks in, their remaining leads stay put. Each move is
+// stamped on the lead (assigned_via 'late_checkin') and logged as a 'System'
+// LeadActivity so the trail survives, without crediting anyone's report.
+const SWEEP_CUTOFF_MIN = 11 * 60 + 30; // 11:30 IST
+const SWEEP_THROTTLE_MS = 5 * 60 * 1000;
+let lastSweepAt = 0;
+
+async function reassignLateCheckins() {
+  const now = Date.now();
+  const ist = new Date(now + 330 * 60 * 1000);
+  if (ist.getUTCHours() * 60 + ist.getUTCMinutes() < SWEEP_CUTOFF_MIN) return { moved: 0 };
+  if (now - lastSweepAt < SWEEP_THROTTLE_MS) return { moved: 0 };
+  lastSweepAt = now;
+
+  const { Lead, User, StaffAttendance, LeadActivity } = require('../models');
+  const today = ist.toISOString().slice(0, 10);
+  const sales = await User.findAll({ where: { role: 'sales', is_active: true }, attributes: ['id', 'name', 'phone'] });
+  if (sales.length < 2) return { moved: 0 }; // nobody to split with
+
+  const att = await StaffAttendance.findAll({ where: { work_date: today, user_id: sales.map((u) => u.id) } });
+  const checkedIn = new Set(att.filter((a) => a.check_in).map((a) => a.user_id));
+  const present = sales.filter((u) => checkedIn.has(u.id)).map((u) => u.name || u.phone);
+  const absent = sales.filter((u) => !checkedIn.has(u.id)).map((u) => u.name || u.phone);
+  if (!present.length || !absent.length) return { moved: 0 };
+
+  const OPEN_STATUSES = ['new', 'contacted', 'follow_up', 'not_connected'];
+  const leads = await Lead.findAll({
+    where: { assigned_to_name: absent, status: OPEN_STATUSES },
+    order: [['id', 'ASC']],
+  });
+  if (!leads.length) return { moved: 0 };
+
+  const counts = Object.fromEntries(present.map((n) => [n, 0]));
+  let moved = 0;
+  for (const lead of leads) {
+    const from = lead.assigned_to_name;
+    let name = present[0];
+    for (const p of present) if (counts[p] < counts[name]) name = p;
+    counts[name] += 1;
+    await lead.update({
+      assigned_to_name: name, assigned_at: new Date(),
+      assigned_by_name: 'Auto (no check-in)', assigned_via: 'late_checkin',
+    });
+    try {
+      await LeadActivity.create({
+        lead_id: lead.id, user_id: null, user_name: 'System', action: 'assign',
+        notes: `auto-reassigned from ${from} to ${name} (no check-in by 11:30 AM)`,
+      });
+    } catch (e) { /* audit trail is best-effort */ }
+    moved += 1;
+  }
+  if (moved) console.log(`[leads] late-checkin sweep: moved ${moved} lead(s) from [${absent.join(', ')}] to [${present.join(', ')}]`);
+  return { moved };
+}
+
 module.exports = {
   getConfig, saveConfig, parseSheetUrl, syncLeads, parseCsv, SETTING_KEY,
   lastSyncInfo: () => lastSync,
-  assignUnassigned, getAssignmentRules,
+  assignUnassigned, getAssignmentRules, reassignLateCheckins,
   // Pure helpers, exported for tests/dry-runs.
   mapHeaders, parseSheetDate, seedStatus, seedFollowUp, normPhone, fetchSheetRows,
 };
