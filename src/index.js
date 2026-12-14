@@ -151,6 +151,21 @@ sequelize.authenticate()
     return ensureSchema(sequelize)
       .catch(err => console.error('⚠️  ensureSchema failed (continuing anyway):', err.message));
   })
+  .then(async () => {
+    // One-time correction (requested 14 Dec 2026): the old held-count split
+    // balancer, skewed by the 11:30 sweep, sent the whole day's leads to one
+    // person. Rebalance that day's untouched split leads to the configured
+    // weights. The SystemSetting row guards it so it runs exactly once.
+    try {
+      const { SystemSetting } = require('./models');
+      const KEY = 'rebalance_split_2026-12-14';
+      const [row, created] = await SystemSetting.findOrCreate({ where: { key: KEY }, defaults: { value: 'running' } });
+      if (created) {
+        const r = await require('./services/leads.service').rebalanceSplitDay('2026-12-14');
+        await row.update({ value: JSON.stringify({ at: new Date().toISOString(), ...r }) });
+      }
+    } catch (e) { console.error('[rebalance] one-time 14 Dec rebalance failed (continuing):', e.message); }
+  })
   .then(() => {
     require('./services/cron.service');
     server.listen(PORT, '0.0.0.0', () => {

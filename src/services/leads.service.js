@@ -500,6 +500,69 @@ async function assignUnassigned() {
   return { assigned };
 }
 
+// ── One-time day rebalance ───────────────────────────────────────────────────
+// Redistributes ONE IST day's split-assigned leads back to the configured
+// weights (largest-remainder targets). Only untouched leads move — status
+// still 'new' and never worked by anyone — so nobody loses a lead they have
+// already called. Moved leads keep assigned_via 'split' and their original
+// assigned_at; the persistent intake tally is not touched (it was seeded
+// ratio-neutral, which this correction restores in the data).
+async function rebalanceSplitDay(dayIST) {
+  const { Op } = require('sequelize');
+  const { Lead, LeadActivity } = require('../models');
+  const rules = await getAssignmentRules();
+  const totalWeight = rules.split.reduce((n, s) => n + (s.weight || 0), 0) || 1;
+  const names = rules.split.map((s) => s.assignee);
+  if (names.length < 2) return { moved: 0, reason: 'single-assignee split' };
+
+  const start = new Date(`${dayIST}T00:00:00+05:30`);
+  const end = new Date(start.getTime() + 24 * 3600 * 1000);
+  const leads = await Lead.findAll({
+    where: { assigned_via: 'split', assigned_to_name: names, assigned_at: { [Op.gte]: start, [Op.lt]: end } },
+    order: [['assigned_at', 'ASC'], ['id', 'ASC']],
+  });
+  if (!leads.length) return { moved: 0, total: 0 };
+
+  const held = Object.fromEntries(names.map((n) => [n, 0]));
+  for (const l of leads) held[l.assigned_to_name] += 1;
+
+  // Largest-remainder targets for the day's pool.
+  const total = leads.length;
+  const exact = rules.split.map((s) => ({ name: s.assignee, exact: (total * (s.weight || 0)) / totalWeight }));
+  const targets = Object.fromEntries(exact.map((e) => [e.name, Math.floor(e.exact)]));
+  let left = total - Object.values(targets).reduce((a, b) => a + b, 0);
+  for (const e of exact.sort((a, b) => (b.exact % 1) - (a.exact % 1))) {
+    if (left <= 0) break;
+    targets[e.name] += 1; left -= 1;
+  }
+
+  const over = names.filter((n) => held[n] > targets[n]);
+  const under = names.filter((n) => held[n] < targets[n]);
+  let moved = 0;
+  for (const from of over) {
+    // Newest untouched leads first — the oldest stay with whoever got them.
+    const movable = leads
+      .filter((l) => l.assigned_to_name === from && l.status === 'new' && !l.status_updated_by_name)
+      .reverse();
+    for (const lead of movable) {
+      if (held[from] <= targets[from]) break;
+      const to = under.find((n) => held[n] < targets[n]);
+      if (!to) break;
+      await lead.update({ assigned_to_name: to, assigned_by_name: 'Rebalance (70/30)' });
+      held[from] -= 1; held[to] += 1; moved += 1;
+      try {
+        await LeadActivity.create({
+          lead_id: lead.id, user_id: null, user_name: 'System', action: 'assign',
+          notes: `rebalanced from ${from} to ${to} (70/30 correction for ${dayIST})`,
+        });
+      } catch (e) { /* trail is best-effort */ }
+    }
+  }
+  const result = { total, moved, targets, after: held };
+  console.log(`[leads] ${dayIST} split rebalance:`, JSON.stringify(result));
+  return result;
+}
+
 // ── Late check-in sweep ──────────────────────────────────────────────────────
 // After 11:30 AM IST, open leads (not yet booked/completed/closed) held by
 // active sales people who have NOT checked in today are redistributed equally
@@ -563,7 +626,7 @@ async function reassignLateCheckins() {
 module.exports = {
   getConfig, saveConfig, parseSheetUrl, syncLeads, parseCsv, SETTING_KEY,
   lastSyncInfo: () => lastSync,
-  assignUnassigned, getAssignmentRules, reassignLateCheckins,
+  assignUnassigned, getAssignmentRules, reassignLateCheckins, rebalanceSplitDay,
   // Pure helpers, exported for tests/dry-runs.
   mapHeaders, parseSheetDate, seedStatus, seedFollowUp, normPhone, fetchSheetRows,
 };
