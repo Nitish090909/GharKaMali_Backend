@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { authenticate, authenticateOptional, authorize } = require('../middleware/auth');
-const { uploadProfile, uploadWorkProof, uploadPlant, uploadBlog, uploadIdProof, uploadShop, uploadVisit } = require('../middleware/upload');
+const { uploadProfile, uploadWorkProof, uploadPlant, uploadBlog, uploadIdProof, uploadShop, uploadBanner, uploadVisit } = require('../middleware/upload');
 const { validate } = require('../middleware/validate');
 const V = require('../middleware/validators');
 const authCtrl = require('../controllers/auth.controller');
@@ -11,6 +11,7 @@ const adminCtrl = require('../controllers/admin.controller');
 const contentCtrl = require('../controllers/content.controller');
 const shopCtrl = require('../controllers/shop.controller');
 const taglineCtrl = require('../controllers/tagline.controller');
+const bannerCtrl = require('../controllers/banner.controller');
 const fieldCtrl = require('../controllers/field.controller');
 const { dateRangeWhere } = require('../utils/dateRange');
 
@@ -850,6 +851,13 @@ router.put('/admin/shop/orders/:id/status', authenticate, authorize('admin', 'su
 
 // ─── TAGLINES ────────────────────────────────────────────────────────────────
 router.get('/taglines', taglineCtrl.getActiveTaglines);
+
+// ─── APP BANNERS (home-screen advertisements) ────────────────────────────────
+router.get('/banners', bannerCtrl.getActiveBanners); // public: the app polls this
+router.get('/admin/banners', authenticate, authorize('admin'), bannerCtrl.getAdminBanners);
+router.post('/admin/banners', authenticate, authorize('admin'), uploadBanner.single('image'), bannerCtrl.createBanner);
+router.put('/admin/banners/:id', authenticate, authorize('admin'), uploadBanner.single('image'), bannerCtrl.updateBanner);
+router.delete('/admin/banners/:id', authenticate, authorize('admin'), bannerCtrl.deleteBanner);
 
 // ─── FAQS ────────────────────────────────────────────────────────────────────
 router.get('/faqs', adminCtrl.getPublicFaqs);

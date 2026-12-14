@@ -647,6 +647,15 @@ const Tagline = sequelize.define('Tagline', {
   display_order: { type: DataTypes.INTEGER, defaultValue: 0 }
 }, { tableName: 'taglines', underscored: true });
 
+// ─── BANNER (advertisement images on the app home screen) ────────────────────
+const Banner = sequelize.define('Banner', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  title: { type: DataTypes.STRING(200) },
+  image_url: { type: DataTypes.STRING(500), allowNull: false },
+  is_active: { type: DataTypes.BOOLEAN, defaultValue: true },
+  display_order: { type: DataTypes.INTEGER, defaultValue: 0 }
+}, { tableName: 'banners', underscored: true });
+
 // ─── TAG ──────────────────────────────────────────────────────────────────────
 const Tag = sequelize.define('Tag', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -1431,6 +1440,7 @@ module.exports = {
   Payment,
   PriceHikeLog,
   Tagline,
+  Banner,
   Tag,
   Faq,
   BookingLog,

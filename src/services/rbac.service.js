@@ -59,7 +59,7 @@ const MODULES = [
   { key: 'wallet',        label: 'Wallet & Cashback',         prefixes: ['wallet'] },
   { key: 'shop',          label: 'Shop',                      prefixes: ['shop', 'product-zone-prices'] },
   { key: 'pricing',       label: 'Pricing, Plans & Zones',    prefixes: ['plans', 'addons', 'pricing', 'surcharges', 'price-hike', 'zones', 'geofence', 'blocked-dates', 'coupons'] },
-  { key: 'marketing',     label: 'Content & Marketing',       prefixes: ['blogs', 'cities', 'faqs', 'taglines', 'tags', 'contacts', 'notifications', 'reviews'] },
+  { key: 'marketing',     label: 'Content & Marketing',       prefixes: ['blogs', 'cities', 'faqs', 'taglines', 'banners', 'tags', 'contacts', 'notifications', 'reviews'] },
   { key: 'support',       label: 'Complaints & SLA',          prefixes: ['complaints', 'sla'] },
   { key: 'team_attendance', label: 'Staff Attendance',        prefixes: ['staff-attendance'] },
   { key: 'offer_letters',  label: 'Offer Letters (HR)',       prefixes: ['offer-letters'] },
