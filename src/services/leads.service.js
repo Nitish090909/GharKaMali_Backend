@@ -399,24 +399,64 @@ async function getAssignmentRules() {
   return DEFAULT_ASSIGN_RULES;
 }
 
+// Persistent intake tally for the weighted split: how many fresh leads the
+// split has GIVEN each person, counted at assignment time. Recounting the DB
+// (the old approach) broke whenever leads later moved — the 11:30 late
+// check-in sweep or a manual reassignment deflated someone's held count and
+// the balancer then funnelled ALL new leads to them to "catch up". The tally
+// only ever grows, so later moves never distort the 70/30 flow.
+const SPLIT_TALLY_KEY = 'lead_split_tally';
+
+async function loadSplitTally() {
+  try {
+    const { SystemSetting } = require('../models');
+    const row = await SystemSetting.findOne({ where: { key: SPLIT_TALLY_KEY } });
+    if (row && row.value) {
+      const v = JSON.parse(row.value);
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+    }
+  } catch (e) { console.error('[leads] split tally read failed:', e.message); }
+  return null;
+}
+
+async function saveSplitTally(tally) {
+  try {
+    const { SystemSetting } = require('../models');
+    const json = JSON.stringify(tally);
+    const [row, created] = await SystemSetting.findOrCreate({ where: { key: SPLIT_TALLY_KEY }, defaults: { value: json } });
+    if (!created) await row.update({ value: json });
+  } catch (e) { console.error('[leads] split tally save failed:', e.message); }
+}
+
 async function assignUnassigned() {
   const { Lead } = require('../models');
   const rules = await getAssignmentRules();
   const unassigned = await Lead.findAll({ where: { assigned_to_name: null }, order: [['id', 'ASC']] });
   if (!unassigned.length) return { assigned: 0 };
 
-  // Current tallies for the weighted pool: ONLY leads the split itself
-  // distributed. Handler/service/stale assignments never consume anyone's
-  // quota — 10 fresh leads land 7/3 regardless of what people already hold.
-  const counts = {};
-  for (const s of rules.split) {
-    counts[s.assignee] = await Lead.count({ where: { assigned_to_name: s.assignee, assigned_via: 'split' } });
-  }
   const totalWeight = rules.split.reduce((n, s) => n + (s.weight || 0), 0) || 1;
+
+  // Intake tally — only leads the split itself distributed. Handler/service/
+  // stale assignments never consume anyone's quota — 10 fresh leads land 7/3
+  // regardless of what people already hold or where leads moved later.
+  let tally = await loadSplitTally();
+  if (!tally) {
+    // First run after the upgrade (or tally lost): seed ratio-neutral at the
+    // current pool size, so the next leads flow exactly per the weights with
+    // no catch-up burst in either direction.
+    const poolSize = await Lead.count({ where: { assigned_via: 'split' } });
+    tally = {};
+    for (const s of rules.split) tally[s.assignee] = Math.round(poolSize * ((s.weight || 0) / totalWeight));
+  }
+  // Only the current split assignees take part in the ratio; names from an
+  // older config stay in the stored tally but out of the math.
+  const counts = {};
+  for (const s of rules.split) counts[s.assignee] = Number.isFinite(tally[s.assignee]) ? tally[s.assignee] : 0;
   const staleBefore = rules.stale_before || null;
   const adminName = staleBefore ? await superAdminName() : null;
 
   let assigned = 0;
+  let splitAssigned = 0;
   for (const lead of unassigned) {
     let name = null;
     // A lead someone has already worked on belongs to that person — the
@@ -451,10 +491,12 @@ async function assignUnassigned() {
         if (deficit > bestDeficit) { bestDeficit = deficit; name = s.assignee; }
       }
       counts[name] += 1;
+      splitAssigned += 1;
     }
     await lead.update({ assigned_to_name: name, assigned_at: new Date(), assigned_by_name: null, assigned_via: via });
     assigned += 1;
   }
+  if (splitAssigned) await saveSplitTally({ ...tally, ...counts });
   return { assigned };
 }
 
