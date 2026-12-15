@@ -135,10 +135,11 @@ const notify = {
       { type: 'booking_cancelled', booking_number: bookingNumber }),
 
   // Gardener-facing: a dispatch offer they can accept or decline in the app.
-  newJobOffer: (fcmToken, bookingNumber, area, date, time, distanceKm, minutes) =>
+  // extra: { offer_id, booking_id, service_type, service_label, expires_at }.
+  newJobOffer: (fcmToken, bookingNumber, area, date, time, distanceKm, minutes, extra = {}) =>
     sendPush(fcmToken, '🌿 New Job Near You!',
-      `${date}${time ? ` ${time}` : ''} · ${area}${distanceKm != null ? ` · ~${distanceKm} km` : ''}. Accept within ${minutes} min.`,
-      { type: 'dispatch_offer', booking_number: bookingNumber }),
+      `${extra.service_label ? `${extra.service_label} · ` : ''}${date}${time ? ` ${time}` : ''} · ${area}${distanceKm != null ? ` · ~${distanceKm} km` : ''}. Accept within ${minutes} min.`,
+      { type: 'dispatch_offer', booking_number: bookingNumber, ...extra }),
 
   // Gardener-facing: half the offer window is gone.
   offerExpiring: (fcmToken, bookingNumber, minutesLeft) =>

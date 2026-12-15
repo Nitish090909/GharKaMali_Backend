@@ -246,6 +246,15 @@ exports.updateEngagement = async (req, res) => {
     if (wasActive && updates.engagement_model && updates.engagement_model !== fromModel) {
       await require('../services/modelSwitch.service').recordAdminChange(p.user_id, fromModel, updates.engagement_model, req.user);
     }
+    // Policy 12h: suspension, exit or a model change revokes open job offers
+    // (accept re-checks eligibility anyway; this clears them from the app now).
+    const modelChanged = updates.engagement_model !== undefined && updates.engagement_model !== fromModel;
+    const leftActive = updates.engagement_status !== undefined && updates.engagement_status !== 'ACTIVE' && updates.engagement_status !== null;
+    if (modelChanged || leftActive) {
+      await require('../services/dispatch.service').revokeGardenerOffers(p.user_id,
+        leftActive ? `gardener ${String(updates.engagement_status).toLowerCase()}` : 'engagement model changed')
+        .catch(e => console.error('[dispatch] revoke on engagement change failed:', e.message));
+    }
     res.json({ success: true, message: 'Engagement updated', data: p });
   } catch (err) { fail(res, 500, err.message); }
 };

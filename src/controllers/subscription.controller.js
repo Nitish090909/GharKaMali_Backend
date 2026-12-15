@@ -451,6 +451,12 @@ exports.selectDates = async (req, res) => {
         total_amount: baseAmountPerVisit + extraAmount
       });
 
+      if (!gardenerId) {
+        // No preferred gardener: wave dispatch picks it up (now if within
+        // policy.dispatch.lead_days of the visit, else from the dispatch tick).
+        require('../services/dispatch.service').startDispatch(booking.id)
+          .catch(e => console.error('[dispatch] selected-date visit start failed:', e.message));
+      }
       if (gardenerId) {
         const { notify: pushNotify } = require('../services/push.service');
         const g = await User.findByPk(gardenerId);
