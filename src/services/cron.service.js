@@ -338,3 +338,14 @@ cron.schedule('30 10 * * *', async () => {
     if (r.escalated) console.log(`[CRON] Rating appeals overdue: ${r.escalated} escalated`);
   } catch (err) { console.error('[CRON] Rating appeal escalation error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
+
+// ── Online tips: close abandoned checkouts — every 5 min ─────────────────────
+// Pending tip attempts older than the configured window (tip_config
+// pending_expiry_minutes, default 30) are re-checked with Razorpay (a missed
+// webhook is credited) and otherwise closed as 'cancelled' (audit: expired).
+cron.schedule('*/5 * * * *', async () => {
+  try {
+    const r = await require('../controllers/tip.controller').expireStaleTips();
+    if (r.expired || r.recovered) console.log(`[CRON] Tips: ${r.expired} abandoned attempt(s) expired, ${r.recovered} recovered from gateway`);
+  } catch (err) { console.error('[CRON] Tip expiry error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });

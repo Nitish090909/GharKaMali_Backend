@@ -48,6 +48,25 @@ const STATEMENTS = [
   "ALTER TABLE tips ADD UNIQUE INDEX uniq_tip_idempotency (idempotency_key)",
   "UPDATE tips SET amount_paise = ROUND(amount * 100) WHERE amount_paise IS NULL",
   "UPDATE tips SET verified_at = created_at WHERE verified_at IS NULL AND status = 'successful'",
+  // Online tips (audit 16 Dec): gateway reconciliation (captured amount, fee,
+  // tax, gateway status/method), failure reason, review flag (amount mismatch
+  // or duplicate visit payment → never credited automatically) and the real
+  // Razorpay refund record.
+  "ALTER TABLE tips ADD COLUMN captured_amount_paise INT NULL",
+  "ALTER TABLE tips ADD COLUMN gateway_fee_paise INT NULL",
+  "ALTER TABLE tips ADD COLUMN gateway_tax_paise INT NULL",
+  "ALTER TABLE tips ADD COLUMN gateway_status VARCHAR(20) NULL",
+  "ALTER TABLE tips ADD COLUMN gateway_method VARCHAR(20) NULL",
+  "ALTER TABLE tips ADD COLUMN failure_reason VARCHAR(255) NULL",
+  "ALTER TABLE tips ADD COLUMN needs_review TINYINT(1) NOT NULL DEFAULT 0",
+  "ALTER TABLE tips ADD COLUMN review_reason VARCHAR(255) NULL",
+  "ALTER TABLE tips ADD COLUMN refund_id VARCHAR(64) NULL",
+  "ALTER TABLE tips ADD COLUMN refund_status VARCHAR(20) NULL",
+  "ALTER TABLE tips ADD COLUMN refund_amount_paise INT NULL",
+  "ALTER TABLE tips ADD COLUMN refunded_at DATETIME NULL",
+  "ALTER TABLE tips ADD INDEX idx_tip_booking_status (booking_id, status)",
+  // City/zone filters key off tips.geofence_id — fill it for older rows.
+  "UPDATE tips t JOIN bookings b ON b.id = t.booking_id SET t.geofence_id = b.geofence_id WHERE t.geofence_id IS NULL AND b.geofence_id IS NOT NULL",
   // Legacy zone FK: bookings.zone_id still pointed at the RETIRED service_zones
   // table, but the app writes GEOFENCE ids into zone_id (mirror of geofence_id).
   // A geofence id with no same-numbered service_zones row made every booking

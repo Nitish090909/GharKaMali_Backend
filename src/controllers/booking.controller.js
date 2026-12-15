@@ -594,7 +594,10 @@ exports.getMyBookings = async (req, res) => {
       offset: (page - 1) * limit
     });
 
-    res.json({ success: true, data: { bookings: rows, total: count, page: parseInt(page), pages: Math.ceil(count / limit) } });
+    // "Already tipped" across sessions: tip_status / tip_amount per visit.
+    const tips = await require('./tip.controller').tipStatusForBookings(rows.map((b) => b.id));
+    const bookings = rows.map((b) => ({ ...b.toJSON(), ...tips[b.id] }));
+    res.json({ success: true, data: { bookings, total: count, page: parseInt(page), pages: Math.ceil(count / limit) } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -626,6 +629,7 @@ exports.getBookingDetail = async (req, res) => {
     if (!access) return res.status(404).json({ success: false, message: 'Booking not found' });
 
     const data = booking.toJSON();
+    if (access !== 'gardener') Object.assign(data, (await require('./tip.controller').tipStatusForBookings([booking.id]))[booking.id]);
     if (access !== 'staff') {
       // Customers and gardeners see only the other party's public details:
       // never the gardener's bank, ID-proof or salary fields.
