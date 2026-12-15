@@ -279,6 +279,15 @@ exports.recordFee = async (req, res) => {
     });
     const cfg = await policy.getPolicy();
     const state = await syncFeeState(gardener.id, cfg);
+    // 12g.1: tell the gardener about every fee event.
+    const amt = `₹${(amount / 100).toLocaleString('en-IN')}`;
+    require('../services/notification.service').notifyUserEverywhere(gardener.id, {
+      title: { payment: `Registration fee received: ${amt}`, refund: `Registration fee refunded: ${amt}`, waiver: 'Registration fee waived' }[b.entry_type],
+      body: b.entry_type === 'waiver'
+        ? 'Your registration fee has been waived.'
+        : `${b.entry_type === 'payment' ? 'We received' : 'We refunded'} ${amt}${entry.reference ? ` (ref ${entry.reference})` : ''}. Fee status: ${state.fee_status || 'updated'}.`,
+      type: 'info', data: { type: 'fee', screen: 'engagement', fee_entry_id: entry.id, entry_type: b.entry_type },
+    }).catch(() => {});
     res.status(201).json({ success: true, message: 'Fee entry recorded', data: { entry, ...state } });
   } catch (err) { fail(res, 500, err.message); }
 };

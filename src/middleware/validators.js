@@ -107,6 +107,7 @@ const auth = {
     name('name'), phone(), email(),
     text('bio', { max: 1000, optional: true }),
     body('experience_years').optional({ values: 'falsy' }).isInt({ min: 0, max: 80 }).toInt(),
+    body('referral_code').optional({ values: 'falsy' }).isString().trim().isLength({ max: 20 }).matches(/^[A-Za-z0-9]+$/).withMessage('Invalid referral code'),
   ],
   updateProfile: [
     name('name', { optional: true }),
