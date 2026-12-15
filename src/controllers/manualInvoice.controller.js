@@ -468,14 +468,14 @@ exports.createManualInvoice = async (req, res) => {
         try {
           await BookingLog.create({
             booking_id: booking.id, event_type: 'created',
-            actor_id: req.user.id, actor_role: 'admin',
+            actor_id: req.user.id, actor_role: req.user.role,
             meta: { source: 'manual_invoice', zone_id: activeZoneId },
             description: `Booking ${booking.booking_number} created by admin (manual invoice)`,
           }, { transaction: t });
           if (gardener_id) {
             await BookingLog.create({
               booking_id: booking.id, event_type: 'assigned',
-              actor_id: req.user.id, actor_role: 'admin',
+              actor_id: req.user.id, actor_role: req.user.role,
               meta: { gardener_id },
               description: assign_mode === 'auto' ? 'Auto-assigned to gardener' : 'Assigned to gardener by admin',
             }, { transaction: t });
