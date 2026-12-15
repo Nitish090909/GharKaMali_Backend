@@ -363,10 +363,20 @@ router.get('/geofences', async (req, res) => {
     const { Geofence } = require('../models');
     const geofences = await Geofence.findAll({
       where: { is_active: true },
-      attributes: ['id', 'name', 'city', 'base_price', 'min_plants', 'surge_multiplier', 'polygon_coords'],
+      attributes: ['id', 'name', 'city', 'base_price', 'min_plants', 'surge_multiplier', 'polygon_coords', 'plant_price_slabs'],
       order: [['city', 'ASC'], ['name', 'ASC']],
     });
-    res.json({ success: true, data: geofences });
+    // base_price / min_plants are derived from the zone's slab table (the old
+    // columns no longer price anything): price at 10 plants, minimum 1 plant.
+    const P = require('../services/oneTimePricing');
+    res.json({
+      success: true,
+      data: geofences.map((g) => {
+        const { plant_price_slabs, ...o } = g.get({ plain: true });
+        const p = P.zonePricing(g);
+        return { ...o, base_price: p.base_price, min_plants: p.min_plants };
+      }),
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -979,6 +989,28 @@ router.get('/admin/pricing/one-time/zones', authenticate, authorize('admin'), pr
 router.put('/admin/pricing/one-time/zones/:id', authenticate, authorize('admin'), pricingCtrl.updateZonePricing);
 router.post('/admin/pricing/one-time/vermicompost/apply-all', authenticate, authorize('admin'), pricingCtrl.applyVermicompostToZones);
 router.get('/admin/pricing/audit', authenticate, authorize('admin'), pricingCtrl.getPricingAudit);
+// Custom quote (> 200 plants) from the app/website → sales lead.
+router.post('/pricing/one-time/custom-quote', authenticateOptional, pricingCtrl.requestCustomQuote);
+// Serviceability by pincode (admin pincode → zone map).
+router.get('/serviceability/pincode/:pincode', pricingCtrl.checkPincode);
+router.get('/admin/zone-pincodes', authenticate, authorize('admin'), pricingCtrl.listZonePincodes);
+router.post('/admin/zone-pincodes', authenticate, authorize('admin'), pricingCtrl.createZonePincodes);
+router.put('/admin/zone-pincodes/:id', authenticate, authorize('admin'), pricingCtrl.updateZonePincode);
+router.delete('/admin/zone-pincodes/:id', authenticate, authorize('admin'), pricingCtrl.deleteZonePincode);
+// GST / HSN / SAC master (invoice codes + fixed rates).
+router.get('/admin/hsn-master', authenticate, authorize('admin'), pricingCtrl.listHsnMaster);
+router.get('/admin/hsn-master/unmapped-products', authenticate, authorize('admin'), pricingCtrl.unmappedProducts);
+router.post('/admin/hsn-master', authenticate, authorize('admin'), pricingCtrl.createHsn);
+router.put('/admin/hsn-master/:id', authenticate, authorize('admin'), pricingCtrl.updateHsn);
+router.delete('/admin/hsn-master/:id', authenticate, authorize('admin'), pricingCtrl.deactivateHsn);
+// Booking-specific surcharges: ops propose, the customer accepts the new total before paying.
+router.get('/admin/bookings/:id/surcharges', authenticate, authorize('admin'), pricingCtrl.getBookingSurcharges);
+router.post('/admin/bookings/:id/surcharges', authenticate, authorize('admin'), pricingCtrl.addBookingSurcharge);
+router.put('/admin/bookings/:id/surcharges/:key', authenticate, authorize('admin'), pricingCtrl.overrideBookingSurcharge);
+router.delete('/admin/bookings/:id/surcharges/:key', authenticate, authorize('admin'), pricingCtrl.removeBookingSurcharge);
+router.get('/bookings/:id/price-revision', authenticate, authorize('customer'), pricingCtrl.getPriceRevision);
+router.post('/bookings/:id/price-revision/accept', authenticate, authorize('customer'), pricingCtrl.acceptPriceRevision);
+router.post('/bookings/:id/price-revision/decline', authenticate, authorize('customer'), pricingCtrl.declinePriceRevision);
 router.get('/admin/surcharges', authenticate, authorize('admin'), pricingCtrl.listSurcharges);
 router.post('/admin/surcharges', authenticate, authorize('admin'), pricingCtrl.createSurcharge);
 router.put('/admin/surcharges/:id', authenticate, authorize('admin'), pricingCtrl.updateSurcharge);
@@ -1424,28 +1456,53 @@ router.get('/addons', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
+// Add add-ons to an existing, still-UNPAID one-time booking (quantity per
+// add-on). The booking is re-priced with the same engine as checkout (coupon
+// before GST, per-line GST) so the payment and the invoice match. Paid
+// bookings can't take add-ons this way (no payment flow for the difference).
 router.post('/bookings/:id/addons', authenticate, authorize('customer'), async (req, res) => {
   try {
-    const { addon_ids } = req.body; // array of { addon_id, quantity }
-    const { AddOnService, BookingAddOn, Booking } = require('../models');
+    const { BookingAddOn, Booking } = require('../models');
+    const bp = require('../services/bookingPricing.service');
+    const P = require('../services/oneTimePricing');
     const booking = await Booking.findOne({ where: { id: req.params.id, customer_id: req.user.id } });
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
     if (!['pending', 'assigned'].includes(booking.status)) return res.status(400).json({ success: false, message: 'Can only add services to pending/assigned bookings' });
+    if (booking.payment_status !== 'pending') return res.status(409).json({ success: false, message: 'This booking is already paid — add-ons can only be added before payment.' });
+    const snap = bp.snapshotOf(booking);
+    if (!booking.coupon_pre_tax || !snap || snap.version !== 2 || !snap.inputs) return res.status(409).json({ success: false, message: 'Please create a new booking to add services.' });
+    const rev = bp.revisionOf(booking);
+    if (rev && rev.status === 'pending') return res.status(409).json({ success: false, code: 'PRICE_REVISION_PENDING', message: 'Please accept the updated price first.' });
 
-    let addedTotal = 0;
-    const created = [];
-    for (const item of addon_ids) {
-      const addon = await AddOnService.findByPk(item.addon_id);
-      if (!addon) continue;
-      const qty = item.quantity || 1;
-      const linePrice = parseFloat(addon.price) * qty;
-      addedTotal += linePrice;
-      const ba = await BookingAddOn.create({ booking_id: booking.id, addon_id: addon.id, quantity: qty, price: linePrice });
-      created.push({ ...ba.toJSON(), addon });
+    const raw = Array.isArray(req.body.addons) ? req.body.addons : req.body.addon_ids; // [{ addon_id, quantity }]
+    let lines;
+    try { lines = await bp.loadAddonLines(raw); } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ success: false, message: e.message, ...(e.body || {}) });
+      throw e;
     }
-    // Update booking total
-    await booking.increment('total_amount', { by: addedTotal });
-    res.json({ success: true, message: `${created.length} add-on(s) added. Extra: ₹${addedTotal}`, data: created });
+    if (!lines.length) return res.status(400).json({ success: false, message: 'Pick at least one add-on' });
+
+    const inputs = JSON.parse(JSON.stringify(snap.inputs));
+    for (const l of lines) {
+      const ex = (inputs.addons || []).find((a) => a.addon_id === l.addon_id);
+      if (ex) ex.quantity += l.quantity; else (inputs.addons = inputs.addons || []).push(l);
+    }
+    const q = P.quoteFromInputs(inputs);
+    for (const l of lines) {
+      const row = await BookingAddOn.findOne({ where: { booking_id: booking.id, addon_id: l.addon_id } });
+      if (row) await row.update({ quantity: (row.quantity || 1) + l.quantity, price: l.unit_price });
+      else await BookingAddOn.create({ booking_id: booking.id, addon_id: l.addon_id, quantity: l.quantity, price: l.unit_price });
+    }
+    await booking.update({
+      total_amount: q.total,
+      pricing_snapshot: { ...snap, inputs, lines: q.lines, subtotal: q.subtotal, discount: q.discount_amount, taxable_total: q.taxable_total, gst_amount: q.gst_amount, total: q.total, repriced_at: new Date().toISOString() },
+    });
+    const added = lines.reduce((s, l) => s + l.unit_price * l.quantity, 0);
+    res.json({
+      success: true,
+      message: `${lines.length} add-on(s) added. New total ₹${q.total.toFixed(0)}`,
+      data: { addons: q.addons, addon_total: q.addon_total, added_pre_gst: Math.round(added * 100) / 100, total_amount: q.total },
+    });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
@@ -1456,7 +1513,11 @@ router.get('/bookings/:id/addons', authenticate, async (req, res) => {
       where: { booking_id: req.params.id },
       include: [{ model: AddOnService, as: 'addon' }]
     });
-    res.json({ success: true, data: addons });
+    // price = unit price; line_total = price × quantity.
+    res.json({
+      success: true,
+      data: addons.map((a) => ({ ...a.toJSON(), unit_price: Number(a.price), line_total: Math.round(Number(a.price) * (a.quantity || 1) * 100) / 100 })),
+    });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
@@ -2447,6 +2508,11 @@ router.patch('/admin/bookings/:id/status', authenticate, authorize('admin'), asy
     const patch = { status };
     if (status === 'completed' && !booking.completed_at) patch.completed_at = new Date();
     await booking.update(patch);
+    // Cancelled by ops: store products bought with the visit go back to stock.
+    if (status === 'cancelled') {
+      require('../services/bookingPricing.service').releaseBookingProducts(booking.id)
+        .catch((e) => console.error('[booking] product stock release failed:', e.message));
+    }
 
     // Activity log — event_type enum lacks 'pending', so corrections to
     // pending are recorded as 'created'; everything else maps 1:1.
