@@ -414,6 +414,15 @@ cron.schedule('0 10 * * *', async () => {
   } catch (err) { console.error('[CRON] Renewal run error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
 
+// ── Approved model switches due today (policy §10) — daily 00:10 IST, and
+// again at 12:10 so a switch held by open jobs applies once they're done.
+cron.schedule('10 0,12 * * *', async () => {
+  try {
+    const r = await require('./modelSwitch.service').applyDue();
+    if (r.applied || r.held) console.log(`[CRON] Model switches: ${r.applied} applied, ${r.held} on hold`);
+  } catch (err) { console.error('[CRON] Model switch apply error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
 // ── Rating appeals past their decision deadline (policy 8.3) — daily 10:30 IST
 cron.schedule('30 10 * * *', async () => {
   try {

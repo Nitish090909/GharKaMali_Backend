@@ -95,7 +95,7 @@ exports.selectModel = async (req, res) => {
     const p = await myProfile(req.user.id);
     if (!p) return fail(res, 404, 'Gardener profile not found');
     if (p.engagement_status === 'ACTIVE') {
-      return fail(res, 409, 'Model switching needs ops approval — please contact the office');
+      return fail(res, 409, 'You are already active — use "Switch model" to request a change (needs ops approval)');
     }
     if (p.engagement_status === 'EXITED' || p.engagement_status === 'SUSPENDED') {
       return fail(res, 403, 'Your account is not eligible to select a model right now');
@@ -239,7 +239,13 @@ exports.updateEngagement = async (req, res) => {
       if (!Array.isArray(days) || !days.length) return fail(res, 400, 'A day-based gardener needs at least one available day');
     }
 
+    const fromModel = p.engagement_model;
+    const wasActive = p.engagement_status === 'ACTIVE';
     await p.update(updates);
+    // Keep the model timeline (used to split pay by model) complete.
+    if (wasActive && updates.engagement_model && updates.engagement_model !== fromModel) {
+      await require('../services/modelSwitch.service').recordAdminChange(p.user_id, fromModel, updates.engagement_model, req.user);
+    }
     res.json({ success: true, message: 'Engagement updated', data: p });
   } catch (err) { fail(res, 500, err.message); }
 };
@@ -287,3 +293,43 @@ exports.getFeeLedger = async (req, res) => {
     res.json({ success: true, data: rows });
   } catch (err) { fail(res, 500, err.message); }
 };
+
+// ── Model switching (policy §10) ─────────────────────────────────────────────
+const modelSwitch = require('../services/modelSwitch.service');
+const handle = (fn) => async (req, res) => {
+  try { await fn(req, res); } catch (err) { fail(res, err.status || 500, err.message); }
+};
+
+// GET /gardener/engagement/switch — rules (next eligible / earliest dates) + my requests.
+exports.mySwitch = handle(async (req, res) => {
+  res.json({ success: true, data: await modelSwitch.gardenerView(req.user.id) });
+});
+
+// POST /gardener/engagement/switch { to_model, available_days?, effective_date?, mid_month?, reason? }
+exports.requestSwitch = handle(async (req, res) => {
+  const r = await modelSwitch.requestSwitch(req.user, req.body || {});
+  res.status(201).json({ success: true, message: 'Switch request sent for approval', data: r });
+});
+
+// POST /gardener/engagement/switch/:id/cancel
+exports.cancelSwitch = handle(async (req, res) => {
+  const r = await modelSwitch.cancelRequest(req.user, req.params.id);
+  res.json({ success: true, message: 'Request cancelled', data: r });
+});
+
+// GET /admin/model-switches?status=pending|approved|held|rejected|cancelled|applied
+exports.adminSwitches = handle(async (req, res) => {
+  res.json({ success: true, data: await modelSwitch.adminList(req.query) });
+});
+
+// POST /admin/model-switches/:id/approve { reason?, vacancy_confirmed?, monthly_salary_paise?, effective_date? }
+exports.approveSwitch = handle(async (req, res) => {
+  const r = await modelSwitch.approve(req.params.id, req.user, req.body || {});
+  res.json({ success: true, message: r.status === 'applied' ? 'Approved and applied' : (r.hold_reason ? 'Approved — on hold until accepted jobs are done' : 'Approved'), data: r });
+});
+
+// POST /admin/model-switches/:id/reject { reason }
+exports.rejectSwitch = handle(async (req, res) => {
+  const r = await modelSwitch.reject(req.params.id, req.user, req.body || {});
+  res.json({ success: true, message: 'Request rejected', data: r });
+});

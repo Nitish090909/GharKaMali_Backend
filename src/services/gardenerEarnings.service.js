@@ -33,6 +33,7 @@ const {
 const { getPolicy } = require('./gardenerPolicy.service');
 const { nowIST } = require('../utils/time');
 const ratings = require('./ratingAppeals.service');
+const modelSwitch = require('./modelSwitch.service');
 
 const periodOf = (m) => m.format('YYYY-MM');
 const currentPeriod = () => periodOf(nowIST());
@@ -256,21 +257,31 @@ async function generateStatements(period) {
       const profile = profileById[gid] || await GardenerProfile.findOne({ where: { user_id: gid } });
       const model = profile?.engagement_status === 'ACTIVE' ? profile.engagement_model : null;
 
-      // Salary accrual for model A — pro-rated by attendance days.
-      if (model === 'SALARIED') {
+      // Salary accrual for model A — pro-rated by attendance days, counting
+      // only the days the gardener was actually salaried this month (policy
+      // §10: a switch in or out of A splits the month; the statement is issued
+      // after the month ends, so the CURRENT model alone can't decide this).
+      const aRanges = profile?.engagement_model || model
+        ? await modelSwitch.salariedRanges(gid, p, profile?.engagement_model || model) : [];
+      if (aRanges.length && (model === 'SALARIED' || profile?.engagement_status === 'ACTIVE')) {
         // NOTE: a LIKE pattern here would be run through the DATEONLY
         // stringifier and silently match nothing — use a real date range.
-        const days = await Attendance.count({
-          where: { gardener_id: gid, date: { [Op.between]: [`${p}-01`, `${p}-31`] }, checkout_at: { [Op.ne]: null } }
-        });
+        let days = 0;
+        for (const rg of aRanges) {
+          days += await Attendance.count({
+            where: { gardener_id: gid, date: { [Op.between]: [rg.from, rg.to] }, checkout_at: { [Op.ne]: null } }
+          });
+        }
         const paidDays = cfg.monthly.paid_days_a || 22;
         const salary = profile.monthly_salary_paise || cfg.salaried.salary_min_paise;
         const amount = Math.round(salary * Math.min(1, days / paidDays));
+        const partial = aRanges.length !== 1 || aRanges[0].from !== `${p}-01` || aRanges[0].to !== require('moment')(`${p}-01`).endOf('month').format('YYYY-MM-DD');
         if (amount > 0) {
           await accrue({
             gardener_id: gid, period: p, entry_type: 'salary', amount_paise: amount,
             source_type: 'period', source_id: parseInt(p.replace('-', '')),
-            notes: `Salary ${p} (${days}/${paidDays} days)`, policy_version: cfg.version
+            notes: `Salary ${p} (${days}/${paidDays} days${partial ? `, salaried ${aRanges.map((r) => `${r.from.slice(8)}–${r.to.slice(8)}`).join(', ')}` : ''})`,
+            meta: partial ? { salaried_ranges: aRanges } : null, policy_version: cfg.version
           });
         }
       }

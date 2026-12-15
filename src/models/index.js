@@ -272,6 +272,42 @@ const GardenerStatement = sequelize.define('GardenerStatement', {
   indexes: [{ unique: true, fields: ['gardener_id', 'period'], name: 'uniq_gardener_statement_period' }]
 });
 
+// ─── MODEL SWITCH REQUEST (policy §10) ───────────────────────────────────────
+// A gardener asks to change engagement model (A SALARIED / B COMMISSION /
+// C DAY_BASED). Every request needs ops approval (ruling 16 Dec 2026). Once in
+// min_gap_months, notice_days ahead, effective on the 1st (mid-month only by
+// exception). Moving to A: ops confirms a vacancy and sets the salary.
+// Applied rows double as the model timeline used to pro-rate pay per model.
+const ModelSwitchRequest = sequelize.define('ModelSwitchRequest', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  from_model: { type: DataTypes.STRING(20) },
+  to_model: { type: DataTypes.STRING(20), allowNull: false },
+  available_days: { type: DataTypes.JSON },                    // to DAY_BASED
+  effective_date: { type: DataTypes.DATEONLY, allowNull: false },
+  mid_month: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  reason: { type: DataTypes.TEXT },
+  source: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'gardener' }, // gardener | admin
+  status: {
+    type: DataTypes.ENUM('pending', 'approved', 'rejected', 'cancelled', 'applied'),
+    allowNull: false, defaultValue: 'pending'
+  },
+  monthly_salary_paise: { type: DataTypes.INTEGER },           // set by approver for A
+  vacancy_confirmed: { type: DataTypes.BOOLEAN },
+  reviewer_id: { type: DataTypes.INTEGER },
+  reviewer_name: { type: DataTypes.STRING(100) },
+  decision_reason: { type: DataTypes.TEXT },
+  decided_at: { type: DataTypes.DATE },
+  hold_reason: { type: DataTypes.STRING(255) },                 // approved but blocked (open jobs)
+  held_alerted_on: { type: DataTypes.DATEONLY },
+  applied_at: { type: DataTypes.DATE },
+  history: { type: DataTypes.JSON },
+}, {
+  tableName: 'model_switch_requests',
+  underscored: true,
+  indexes: [{ fields: ['gardener_id', 'status'] }, { fields: ['status', 'effective_date'] }]
+});
+
 // ─── RATING WARNING (policy 8.1 / 8.3) ───────────────────────────────────────
 // Written warning issued at the month-end rating check when the 90-day average
 // first drops below the warn threshold. Valid 90 days; a deduction needs a
@@ -1816,8 +1852,10 @@ RatingAppeal.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constr
 RatingAppeal.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
 RatingAppeal.belongsTo(GardenerStatement, { foreignKey: 'statement_id', as: 'statement', constraints: false });
 RatingWarning.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
+ModelSwitchRequest.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
 
 module.exports = {
+  ModelSwitchRequest,
   RatingWarning,
   RatingAppeal,
   SubscriptionRenewal,

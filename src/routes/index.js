@@ -2033,6 +2033,13 @@ router.get('/gardener/engagement/models', authenticate, authorize('gardener'), e
 router.get('/gardener/engagement', authenticate, authorize('gardener'), engagementCtrl.getMyEngagement);
 router.post('/gardener/engagement/select', authenticate, authorize('gardener'), engagementCtrl.selectModel);
 router.post('/gardener/engagement/accept-tnc', authenticate, authorize('gardener'), engagementCtrl.acceptTnc);
+// Model switching (policy §10) — every request needs ops approval.
+router.get('/gardener/engagement/switch', authenticate, authorize('gardener'), engagementCtrl.mySwitch);
+router.post('/gardener/engagement/switch', authenticate, authorize('gardener'), engagementCtrl.requestSwitch);
+router.post('/gardener/engagement/switch/:id/cancel', authenticate, authorize('gardener'), engagementCtrl.cancelSwitch);
+router.get('/admin/model-switches', authenticate, authorize('admin'), engagementCtrl.adminSwitches);
+router.post('/admin/model-switches/:id/approve', authenticate, authorize('admin'), engagementCtrl.approveSwitch);
+router.post('/admin/model-switches/:id/reject', authenticate, authorize('admin'), engagementCtrl.rejectSwitch);
 router.get('/admin/gardener-policy', authenticate, authorize('admin'), engagementCtrl.getPolicy);
 router.put('/admin/gardener-policy', authenticate, authorize('admin'), engagementCtrl.savePolicy);
 router.get('/admin/gardener-policy/engagements', authenticate, authorize('admin'), engagementCtrl.listEngagements);
