@@ -560,6 +560,15 @@ exports.razorpayWebhook = async (req, res) => {
         await require('../services/subscriptionRenewal.service')
           .onRecurringPaymentFailed(entity.order_id, entity.error_description || entity.error_reason);
       } catch (e) { console.error('[webhook] renewal failure handling failed:', e.message); }
+      // …or a gardener TIP attempt failed (no-op for any other order).
+      try { await require('./tip.controller').failTipByOrderId(entity.order_id, entity); }
+      catch (e) { console.error('[webhook] tip failure handling failed:', e.message); }
+      return res.json({ success: true });
+    }
+    // Refund lifecycle — only tips issue gateway refunds today.
+    if (event && event.startsWith('refund.')) {
+      try { await require('./tip.controller').onRefundEvent(event, req.body.payload?.refund?.entity); }
+      catch (e) { console.error('[webhook] refund event failed:', e.message); }
       return res.json({ success: true });
     }
 
@@ -574,7 +583,7 @@ exports.razorpayWebhook = async (req, res) => {
       } else {
         // Not a Payment order — may be a gardener TIP (separate ledger).
         try {
-          await require('./tip.controller').fulfillTipByOrderId(entity.order_id, entity.id);
+          await require('./tip.controller').fulfillTipByOrderId(entity.order_id, entity.id, entity);
         } catch (e) { console.error('[webhook] tip fulfillment failed:', e.message); }
       }
     }

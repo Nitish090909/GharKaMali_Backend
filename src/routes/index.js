@@ -938,6 +938,9 @@ router.get('/tips/config', tipCtrl.getConfig); // public: suggested amounts + li
 router.post('/tips', authenticate, authorize('customer'), tipCtrl.createTip);
 router.post('/tips/verify', authenticate, authorize('customer'), tipCtrl.verifyTip);
 router.post('/tips/cancel', authenticate, authorize('customer'), tipCtrl.cancelTip);
+router.post('/tips/fail', authenticate, authorize('customer'), tipCtrl.failTip); // checkout reported payment.failed
+router.get('/tips/:id', authenticate, authorize('customer'), tipCtrl.getMyTip);  // poll own tip status
+router.post('/visits/:booking_id/tips', authenticate, authorize('customer'), tipCtrl.createTip); // spec alias of POST /tips
 // Gardener: read-only, own data only (ids come from the auth token, never params)
 router.get('/gardeners/me/tips/summary', authenticate, authorize('gardener'), tipCtrl.myTipSummary);
 router.get('/gardeners/me/tips', authenticate, authorize('gardener'), tipCtrl.myTips);
@@ -948,7 +951,14 @@ router.get('/admin/tips/config', authenticate, authorize('admin'), tipCtrl.getCo
 router.put('/admin/tips/config', authenticate, authorize('admin'), tipCtrl.saveConfig);
 router.get('/admin/tips', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminListTips);
 router.get('/admin/tips/:id', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminTipDetail);
-router.post('/admin/tips/:id/reverse', authenticate, authorize('admin'), tipCtrl.adminReverseTip);
+// Refund (decision 9b: only before payout) — real Razorpay refund. /reverse
+// is kept as an alias for older admin builds; both go through the refund path.
+router.post('/admin/tips/:id/refund', authenticate, authorize('admin'), tipCtrl.adminRefundTip);
+router.post('/admin/tips/:id/reverse', authenticate, authorize('admin'), tipCtrl.adminRefundTip);
+// Reports & CSV exports (§8, finance) — the RBAC guard treats /reports/ paths as
+// exports, so panel roles need analytics:export (accounts/business have it).
+router.get('/admin/reports/tips', authenticate, authorize('admin'), tipCtrl.adminTipReport);
+router.get('/admin/reports/tips/export', authenticate, authorize('admin'), tipCtrl.adminTipExport);
 router.get('/admin/payouts', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminListPayouts);
 router.post('/admin/payouts', authenticate, authorize('admin'), tipCtrl.adminCreatePayout);
 router.post('/admin/payouts/:id/approve', authenticate, authorize('admin'), tipCtrl.adminApprovePayout);
