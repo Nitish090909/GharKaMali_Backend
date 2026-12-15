@@ -49,7 +49,7 @@ const MODULES = [
   { key: 'analytics',     label: 'Analytics & Reports',       prefixes: ['analytics', 'reports', 'utilization'] },
   { key: 'leads',         label: 'Leads',                     prefixes: ['leads'] },
   { key: 'bookings',      label: 'Bookings',                  prefixes: ['bookings', 'dispatch'] },
-  { key: 'operations',    label: 'Field Ops & Attendance',    prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'attendance', 'leaves', 'assets', 'customer-requests'] },
+  { key: 'operations',    label: 'Field Ops & Attendance',    prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'attendance', 'leaves', 'assets', 'customer-requests', 'ops-tasks'] },
   { key: 'subscriptions', label: 'Subscriptions',             prefixes: ['subscriptions', 'manual-plans', 'renewals'] },
   { key: 'customers',     label: 'Customers & Plant History', prefixes: ['customers', 'plants'] },
   { key: 'staff',         label: 'Gardeners & Supervisors',   prefixes: ['gardeners', 'supervisors', 'gardener-policy', 'payouts', 'gardener-referrals', 'rating-appeals', 'rating-warnings', 'model-switches'] },

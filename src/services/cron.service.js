@@ -321,6 +321,39 @@ cron.schedule('10 0,12 * * *', async () => {
   } catch (err) { console.error('[CRON] Model switch apply error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
 
+// ── Visit report + field attendance jobs (visitCron.service) — IST ───────────
+// 09:30: compost / fertilizer / next-action "Due Soon" reminders (customer + ops).
+cron.schedule('30 9 * * *', async () => {
+  try {
+    const r = await require('./visitCron.service').dueSoonReminders();
+    if (r.materials || r.actions) console.log(`[CRON] Due-soon reminders: ${r.materials} treatment(s), ${r.actions} next action(s)`);
+  } catch (err) { console.error('[CRON] Due-soon reminder error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// 18:00: check-out reminder to gardeners still checked in (policy 12d.3).
+cron.schedule('0 18 * * *', async () => {
+  try {
+    const n = await require('./visitCron.service').checkoutReminders();
+    if (n) console.log(`[CRON] Check-out reminders sent: ${n}`);
+  } catch (err) { console.error('[CRON] Check-out reminder error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// 08:30: yesterday's missing check-outs → ops task + alert, no automatic overtime.
+cron.schedule('30 8 * * *', async () => {
+  try {
+    const n = await require('./visitCron.service').reportMissingCheckouts();
+    if (n) console.log(`[CRON] Missing check-outs reported: ${n}`);
+  } catch (err) { console.error('[CRON] Missing check-out report error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// 19:00: evening-before reminder to gardeners of tomorrow's assigned visits.
+cron.schedule('0 19 * * *', async () => {
+  try {
+    const n = await require('./visitCron.service').gardenerVisitReminders();
+    if (n) console.log(`[CRON] Tomorrow's-visits reminders sent to ${n} gardener(s)`);
+  } catch (err) { console.error('[CRON] Gardener visit reminder error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
 // ── Rating appeals past their decision deadline (policy 8.3) — daily 10:30 IST
 cron.schedule('30 10 * * *', async () => {
   try {

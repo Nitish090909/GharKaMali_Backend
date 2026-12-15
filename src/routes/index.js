@@ -2102,20 +2102,57 @@ router.get('/admin/visits', authenticate, authorize('admin', 'supervisor'), visi
 router.post('/admin/visits/:bookingId/reopen-checklist', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.reopenChecklist);
 router.get('/admin/customer-requests', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminListRequests);
 router.patch('/admin/customer-requests/:id', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminUpdateRequest);
+router.post('/admin/customer-requests/:id/convert', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.convertRequest);
+
+// Visit report hardening: summary, GPS status, customer confirmation/history,
+// admin overrides with audit trail, GPS trail, repeat issues, ops tasks.
+const visitOpsCtrl = require('../controllers/visitOps.controller');
+router.put('/gardener/visits/:bookingId/summary', authenticate, authorize('gardener'), fieldCtrl.saveVisitSummary);
+router.post('/gardener/visits/:bookingId/gps-status', authenticate, authorize('gardener'), fieldCtrl.reportGpsStatus);
+router.post('/visits/:bookingId/confirmation', authenticate, authorize('customer'), visitReportCtrl.customerConfirmation);
+router.get('/visits/history', authenticate, authorize('customer'), visitOpsCtrl.myHistory);
+router.get('/admin/visits/repeat-issues', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.repeatIssues);
+router.post('/admin/visits/:bookingId/lock', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.relockReport);
+router.post('/admin/visits/:bookingId/review', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.markReviewed);
+router.patch('/admin/visits/:bookingId/checklist', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editChecklist);
+router.patch('/admin/visits/:bookingId/summary', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editSummary);
+router.post('/admin/visits/:bookingId/photos', authenticate, authorize('admin', 'supervisor'), uploadVisit.single('photo'), fieldCtrl.uploadVisitPhoto);
+router.post('/admin/visits/:bookingId/photos/:photoId/hide', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.hidePhoto);
+router.post('/admin/visits/:bookingId/photos/:photoId/unhide', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.unhidePhoto);
+router.post('/admin/visits/:bookingId/materials', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.addMaterials);
+router.patch('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editMaterial);
+router.delete('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.deleteMaterial);
+router.patch('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editHealthReport);
+router.delete('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.deleteHealthReport);
+router.get('/admin/visits/:bookingId/audit', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.auditTrail);
+router.get('/admin/visits/:bookingId/trail', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.gpsTrail);
+router.get('/admin/customers/:id/visit-history', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.adminCustomerHistory);
+router.get('/admin/ops-tasks', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.listTasks);
+router.post('/admin/ops-tasks', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.createTask);
+router.patch('/admin/ops-tasks/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.updateTask);
 
 // ─── TOOLS & ASSETS (supervisor-managed; gardener sees "My Tools") ───────────
+// Photo fields accept multipart uploads: photo (asset), issue_photo, return_photo.
+const { uploadAsset } = require('../middleware/upload');
+const assetPhotos = uploadAsset.fields([{ name: 'photo', maxCount: 1 }, { name: 'issue_photo', maxCount: 1 }, { name: 'return_photo', maxCount: 1 }]);
 router.get('/gardener/assets', authenticate, authorize('gardener'), assetCtrl.myAssets);
+router.get('/gardener/assets/requests', authenticate, authorize('gardener'), assetCtrl.myRequests);
 router.post('/gardener/assets/request', authenticate, authorize('gardener'), assetCtrl.requestTool);
 router.post('/gardener/assets/:allocationId/acknowledge', authenticate, authorize('gardener'), assetCtrl.acknowledge);
 router.post('/gardener/assets/:allocationId/report', authenticate, authorize('gardener'), assetCtrl.reportIssue);
 router.get('/admin/assets/dashboard', authenticate, authorize('admin', 'supervisor'), assetCtrl.dashboard);
+router.get('/admin/assets/requests', authenticate, authorize('admin', 'supervisor'), assetCtrl.listRequests);
+router.post('/admin/assets/requests/:id/approve', authenticate, authorize('admin', 'supervisor'), assetCtrl.approveRequest);
+router.post('/admin/assets/requests/:id/reject', authenticate, authorize('admin', 'supervisor'), assetCtrl.rejectRequest);
+router.post('/admin/assets/requests/:id/fulfil', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.fulfilRequest);
 router.get('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.list);
-router.post('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.create);
+router.post('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.create);
 router.get('/admin/assets/:id/history', authenticate, authorize('admin', 'supervisor'), assetCtrl.history);
-router.patch('/admin/assets/:id', authenticate, authorize('admin', 'supervisor'), assetCtrl.update);
-router.post('/admin/assets/:id/allocate', authenticate, authorize('admin', 'supervisor'), assetCtrl.allocate);
-router.post('/admin/assets/:id/return', authenticate, authorize('admin', 'supervisor'), assetCtrl.returnAsset);
+router.patch('/admin/assets/:id', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.update);
+router.post('/admin/assets/:id/allocate', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.allocate);
+router.post('/admin/assets/:id/return', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.returnAsset);
 router.post('/admin/assets/:id/transfer', authenticate, authorize('admin', 'supervisor'), assetCtrl.transfer);
+router.post('/admin/assets/:id/replace', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.replace);
 router.post('/admin/assets/:id/maintenance', authenticate, authorize('admin', 'supervisor'), assetCtrl.recordMaintenance);
 router.get('/admin/gardeners/:id/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.gardenerAssets);
 
@@ -2292,6 +2329,8 @@ router.patch('/admin/gardeners/:id/toggle', authenticate, authorize('admin'), as
     const { User } = require('../models');
     const user = await User.findOne({ where: { id: req.params.id, role: 'gardener' } });
     if (!user) return res.status(404).json({ success: false, message: 'Gardener not found' });
+    // Deactivating: outstanding company tools block it unless forced with a reason.
+    if (user.is_active && !await assetCtrl.guardDeactivation(req, res, user.id)) return;
     await user.update({ is_active: !user.is_active });
     res.json({ success: true, message: `Gardener ${user.is_active ? 'activated' : 'deactivated'}`, data: { is_active: user.is_active } });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
@@ -2786,6 +2825,9 @@ router.get('/admin/reports/export', authenticate, authorize('admin'), async (req
   try {
     const db = require('../config/database');
     const { type = 'bookings', format = 'csv' } = req.query;
+    // Visit reports: duration, travel KM, checklist completion, photo counts,
+    // plant health and flags (CSV or XLSX; same filters as GET /admin/visits).
+    if (type === 'visits') return require('../controllers/visitOps.controller').exportVisits(req, res);
 
     let query = '';
     let filename = '';
@@ -2822,7 +2864,7 @@ router.get('/admin/reports/export', authenticate, authorize('admin'), async (req
         filename = 'customers_report';
         break;
       default:
-        return res.status(400).json({ success: false, message: 'Invalid report type. Use: bookings, orders, earnings, customers' });
+        return res.status(400).json({ success: false, message: 'Invalid report type. Use: bookings, orders, earnings, customers, visits' });
     }
 
     const rows = await db.query(query, { type: db.QueryTypes.SELECT });
@@ -3102,6 +3144,14 @@ router.post('/gardener/visits/:bookingId/photos', authenticate, authorize('garde
 router.get('/gardener/visits/:bookingId/report', authenticate, authorize('gardener'), fieldCtrl.getVisitReport);
 router.post('/gardener/visits/:bookingId/health', authenticate, authorize('gardener'), fieldCtrl.createHealthReport);
 router.post('/gardener/visits/:bookingId/materials', authenticate, authorize('gardener'), fieldCtrl.addMaterials);
+// Edit / remove entries until the report locks at completion.
+router.patch('/gardener/visits/:bookingId/photos/:photoId', authenticate, authorize('gardener'), fieldCtrl.updateVisitPhoto);
+router.delete('/gardener/visits/:bookingId/photos/:photoId', authenticate, authorize('gardener'), fieldCtrl.deleteVisitPhoto);
+router.patch('/gardener/visits/:bookingId/health/:id', authenticate, authorize('gardener'), fieldCtrl.updateHealthReport);
+router.delete('/gardener/visits/:bookingId/health/:id', authenticate, authorize('gardener'), fieldCtrl.deleteHealthReport);
+router.patch('/gardener/visits/:bookingId/materials/:id', authenticate, authorize('gardener'), fieldCtrl.updateMaterial);
+router.delete('/gardener/visits/:bookingId/materials/:id', authenticate, authorize('gardener'), fieldCtrl.deleteMaterial);
+router.put('/gardener/available-days', authenticate, authorize('gardener'), fieldCtrl.changeAvailableDays);
 router.post('/gardener/leads', authenticate, authorize('gardener'), fieldCtrl.createLead);
 router.get('/gardener/leads', authenticate, authorize('gardener'), fieldCtrl.getMyLeads);
 router.post('/gardener/escalations', authenticate, authorize('gardener'), uploadVisit.single('photo'), fieldCtrl.createEscalation);
@@ -3119,6 +3169,8 @@ router.put('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'), f
 router.get('/admin/escalations', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetEscalations);
 router.put('/admin/escalations/:id/resolve', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminResolveEscalation);
 router.get('/admin/attendance', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetAttendance);
+router.post('/admin/attendance', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminCreateAttendance);
+router.patch('/admin/attendance/:id', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminCorrectAttendance);
 router.get('/admin/leaves', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetLeaves);
 router.put('/admin/leaves/:id', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminReviewLeave);
 router.get('/admin/checklist-templates', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetChecklistTemplates);
