@@ -492,7 +492,17 @@ exports.rejectGardener = async (req, res) => {
   try {
     const { user_id, reason } = req.body;
     await User.update({ is_active: false }, { where: { id: user_id } });
-    res.json({ success: true, message: 'Gardener rejected' });
+    // Policy 6.2: a gardener the company rejects gets the registration fee back
+    // in full — queue the refund for ops to pay (decided in Fee refunds).
+    let refund = null;
+    try {
+      const p = await GardenerProfile.findOne({ where: { user_id }, attributes: ['fee_paid_paise'] });
+      if (p && p.fee_paid_paise > 0) {
+        refund = await require('../services/gardenerOnboarding.service')
+          .requestRefund(user_id, { reason_code: 'company_rejected', note: reason || 'Application rejected' }, req.user);
+      }
+    } catch (e) { if (e.status !== 409) console.error('[reject] refund queue failed:', e.message); }
+    res.json({ success: true, message: refund ? 'Gardener rejected — fee refund queued for approval' : 'Gardener rejected', ...(refund ? { data: { fee_refund_id: refund.id } } : {}) });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

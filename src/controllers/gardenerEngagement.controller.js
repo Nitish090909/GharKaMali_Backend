@@ -16,23 +16,10 @@ async function myProfile(userId) {
   return GardenerProfile.findOne({ where: { user_id: userId } });
 }
 
+const onboarding = require('../services/gardenerOnboarding.service');
+
 // Recompute fee_status / fee_paid_paise from the ledger (single source of truth).
-async function syncFeeState(gardenerId, cfg) {
-  const rows = await GardenerFeeLedger.findAll({ where: { gardener_id: gardenerId } });
-  let paid = 0, waived = false;
-  for (const r of rows) {
-    if (r.entry_type === 'payment') paid += r.amount_paise;
-    else if (r.entry_type === 'refund') paid -= r.amount_paise;
-    else if (r.entry_type === 'waiver') waived = true;
-  }
-  const required = cfg.fees.registration_fee_paise;
-  const fee_status = waived ? 'waived' : paid >= required ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
-  await GardenerProfile.update(
-    { fee_status, fee_paid_paise: Math.max(paid, 0) },
-    { where: { user_id: gardenerId } }
-  );
-  return { fee_status, fee_paid_paise: Math.max(paid, 0), required_paise: required };
-}
+const syncFeeState = (gardenerId, cfg) => onboarding.syncFeeState(gardenerId, cfg);
 
 // ── Gardener-facing ──────────────────────────────────────────────────────────
 
@@ -58,6 +45,7 @@ exports.getMyEngagement = async (req, res) => {
     const cfg = await policy.getPolicy();
     const p = await myProfile(req.user.id);
     if (!p) return fail(res, 404, 'Gardener profile not found');
+    const list = await onboarding.checklist(req.user.id, cfg);
     res.json({
       success: true,
       data: {
@@ -68,10 +56,18 @@ exports.getMyEngagement = async (req, res) => {
         model_selected_at: p.model_selected_at,
         tnc_version: p.tnc_version,
         tnc_accepted_at: p.tnc_accepted_at,
+        // Terms §21: false after the admin publishes a new version — the app
+        // must show the Terms again; no offers until accepted.
+        tnc_current: list.tnc_current,
+        tnc_version_required: cfg.tnc_version,
+        preferred_language: p.preferred_language || null,
         fee_status: p.fee_status,
         fee_paid_paise: p.fee_paid_paise,
         registration_fee_paise: cfg.fees.registration_fee_paise,
         policy_version: cfg.version,
+        can_activate: list.can_activate,
+        onboarding_missing: list.missing,
+        dispatch_eligible: list.dispatch_eligible,
       },
     });
   } catch (err) { fail(res, 500, err.message); }
@@ -102,37 +98,57 @@ exports.selectModel = async (req, res) => {
     }
 
     const cfg = await policy.getPolicy();
+    const language = ['hi', 'en'].includes(String(req.body?.language).toLowerCase()) ? String(req.body.language).toLowerCase() : null;
     await p.update({
       engagement_model: model,
       engagement_status: 'PENDING', // activation happens after verification + fee (admin)
       available_days: days,
       model_selected_at: new Date(),
       model_policy_version: cfg.version,
+      ...(language ? { preferred_language: language } : {}),
     });
     res.json({ success: true, message: 'Model selected', data: { engagement_model: model, engagement_status: 'PENDING', available_days: days } });
   } catch (err) { fail(res, 500, err.message); }
 };
 
-// POST /gardener/engagement/accept-tnc { language?, device? }
-// Stores the consent row (12a.5): gardener, T&C version, model, language,
-// device, server timestamp, IP. The box must be ticked in the app; the server
-// just refuses consent before a model is chosen.
+// POST /gardener/engagement/accept-tnc
+//   { language, device, scopes[4], scrolled_to_end: true, otp, otp_reference, tnc_version? }
+// Onboarding Pack part B: the gardener scrolls to the end, ticks the four
+// boxes (terms, conduct, deductions, data_consent) and signs with an OTP sent
+// by POST /gardener/onboarding/terms/otp. Stores the consent row (12a.5):
+// gardener, T&C version, model, language, device, IP, server timestamp, OTP
+// reference + verification time; then sends the gardener a copy (WhatsApp +
+// in-app, with the public read-only link). With policy
+// onboarding.tnc_esign_required = 0 the old tick-only acceptance still works.
 exports.acceptTnc = async (req, res) => {
   try {
     const p = await myProfile(req.user.id);
     if (!p) return fail(res, 404, 'Gardener profile not found');
     if (!p.engagement_model) return fail(res, 400, 'Choose a model before accepting the terms');
+    if (p.engagement_status === 'EXITED') return fail(res, 403, 'Your engagement has ended');
 
     const cfg = await policy.getPolicy();
-    const language = ['hi', 'en'].includes(String(req.body?.language).toLowerCase()) ? String(req.body.language).toLowerCase() : 'en';
-    const device = String(req.body?.device || '').slice(0, 200) || null;
+    const b = req.body || {};
+    if (b.tnc_version && String(b.tnc_version) !== cfg.tnc_version) {
+      return fail(res, 409, `The terms were updated to version ${cfg.tnc_version} — please read the new version`);
+    }
+    const language = ['hi', 'en'].includes(String(b.language).toLowerCase()) ? String(b.language).toLowerCase() : (p.preferred_language || 'en');
+    const device = String(b.device || '').slice(0, 200) || null;
+    const esign = Number(cfg.onboarding.tnc_esign_required) === 1;
+    const REQUIRED_SCOPES = onboarding.SCOPES.map((s) => s.key);
+    const given = Array.isArray(b.scopes) ? [...new Set(b.scopes.map((s) => String(s).slice(0, 40)))].slice(0, 10) : null;
 
-    // Onboarding Pack part B: the app ticks 4 separate boxes; store which.
-    const scopes = Array.isArray(req.body?.scopes)
-      ? req.body.scopes.map((s) => String(s).slice(0, 40)).slice(0, 10)
-      : ['terms', 'conduct', 'deductions', 'data_consent'];
+    let otpRow = null;
+    if (esign) {
+      if (b.scrolled_to_end !== true) return fail(res, 400, 'Please scroll to the end of the terms before accepting');
+      const missing = REQUIRED_SCOPES.filter((k) => !(given || []).includes(k));
+      if (missing.length) return fail(res, 400, `Tick every box to continue (missing: ${missing.join(', ')})`);
+      try {
+        otpRow = await onboarding.verifyOtp({ phone: req.user.phone, purpose: 'tnc_sign', otp: b.otp, reference: b.otp_reference });
+      } catch (e) { return fail(res, e.status || 400, e.message); }
+    }
 
-    await GardenerConsent.create({
+    const consent = await GardenerConsent.create({
       gardener_id: req.user.id,
       consent_type: 'tnc',
       tnc_version: cfg.tnc_version,
@@ -140,12 +156,20 @@ exports.acceptTnc = async (req, res) => {
       policy_version: cfg.version,
       language,
       device,
-      ip: req.ip || null,
-      scopes,
-      otp_reference: req.body?.otp_reference ? String(req.body.otp_reference).slice(0, 50) : null,
+      ip: (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || null,
+      scopes: given || REQUIRED_SCOPES,
+      otp_reference: otpRow ? otpRow.reference : (b.otp_reference ? String(b.otp_reference).slice(0, 50) : null),
+      otp_verified_at: otpRow ? otpRow.verified_at : null,
+      scrolled_to_end: b.scrolled_to_end === true,
     });
-    await p.update({ tnc_version: cfg.tnc_version, tnc_accepted_at: new Date() });
-    res.json({ success: true, message: 'Terms accepted', data: { tnc_version: cfg.tnc_version } });
+    await p.update({ tnc_version: cfg.tnc_version, tnc_accepted_at: new Date(), preferred_language: language });
+    let copy = null;
+    try { copy = await onboarding.sendTermsCopy(req.user, consent, cfg.tnc_version, language); }
+    catch (e) { console.error('[tnc] copy send failed:', e.message); }
+    res.json({
+      success: true, message: 'Terms accepted',
+      data: { tnc_version: cfg.tnc_version, consent_id: consent.id, otp_reference: consent.otp_reference, copy_channel: copy?.channel || null, copy_url: copy?.url || null },
+    });
   } catch (err) { fail(res, 500, err.message); }
 };
 
@@ -161,7 +185,13 @@ exports.getPolicy = async (req, res) => {
 // PUT /admin/gardener-policy — partial update; validated, version bumped.
 exports.savePolicy = async (req, res) => {
   try {
+    const before = (await policy.getPolicy()).tnc_version;
     const next = await policy.savePolicy(req.body || {});
+    // Terms §21: a new T&C version needs everyone to accept again before new
+    // offers (the dispatch gate checks it); tell them.
+    if (next.tnc_version !== before) {
+      onboarding.notifyTermsChanged(next.tnc_version).catch((e) => console.error('[policy] T&C notify failed:', e.message));
+    }
     res.json({ success: true, message: `Policy saved (version ${next.version})`, data: next });
   } catch (err) { fail(res, err.status || 500, err.message); }
 };
@@ -178,7 +208,8 @@ exports.listEngagements = async (req, res) => {
     const profiles = await GardenerProfile.findAll({
       where: { user_id: gardeners.map((g) => g.id) },
       attributes: ['user_id', 'engagement_model', 'engagement_status', 'monthly_salary_paise', 'available_days',
-        'model_selected_at', 'tnc_version', 'tnc_accepted_at', 'fee_status', 'fee_paid_paise', 'rating'],
+        'model_selected_at', 'tnc_version', 'tnc_accepted_at', 'fee_status', 'fee_paid_paise', 'rating',
+        'preferred_language', 'identity_review', 'activated_at'],
     });
     const byUser = Object.fromEntries(profiles.map((p) => [p.user_id, p]));
     res.json({
@@ -186,9 +217,12 @@ exports.listEngagements = async (req, res) => {
       data: {
         registration_fee_paise: cfg.fees.registration_fee_paise,
         policy_version: cfg.version,
+        tnc_version: cfg.tnc_version,
         gardeners: gardeners.map((g) => ({
           id: g.id, name: g.name, phone: g.phone, is_active: g.is_active, is_approved: g.is_approved,
           ...(byUser[g.id] ? byUser[g.id].toJSON() : {}),
+          tnc_current: onboarding.isTncCurrent(byUser[g.id], cfg),
+          dispatch_eligible: !!(g.is_active && g.is_approved && onboarding.isDispatchEligible(byUser[g.id], cfg)),
         })),
       },
     });
@@ -239,6 +273,38 @@ exports.updateEngagement = async (req, res) => {
       if (!Array.isArray(days) || !days.length) return fail(res, 400, 'A day-based gardener needs at least one available day');
     }
 
+    const fromStatus = p.engagement_status;
+    const statusChanging = updates.engagement_status !== undefined && updates.engagement_status !== fromStatus;
+    const reason = String(b.reason || b.override_reason || '').trim();
+    // 12g.2: suspensions (and exits) are decided with a reason.
+    if (statusChanging && ['SUSPENDED', 'EXITED'].includes(updates.engagement_status) && reason.length < 5) {
+      return fail(res, 400, `A reason is required to set ${updates.engagement_status}`);
+    }
+
+    // Activation gate (founder decision 16 Dec 2026): T&C (current version),
+    // registration fee and verified documents — plus a chosen model and no
+    // open duplicate-identity flag (12h). Super Admin may override with a
+    // mandatory reason; the override and what was missing are recorded.
+    let override = false, missing = null;
+    if (statusChanging && updates.engagement_status === 'ACTIVE') {
+      const list = await onboarding.checklist(p.user_id, cfg);
+      // The model may be set in this same request.
+      missing = list.missing.filter((k) => !(k === 'model_selected' && updates.engagement_model));
+      if (missing.length) {
+        const why = String(b.override_reason || '').trim();
+        if (!(b.override === true && req.user.role === 'admin' && why.length >= 10)) {
+          return res.status(409).json({
+            success: false,
+            code: 'ONBOARDING_INCOMPLETE',
+            message: `Cannot activate: ${missing.map((k) => k.replace(/_/g, ' ')).join(', ')} pending.`
+              + (req.user.role === 'admin' ? ' To override, send override: true with override_reason (10+ characters).' : ' Only the Super Admin can override.'),
+            data: { missing, items: list.items.filter((i) => missing.includes(i.key)) },
+          });
+        }
+        override = true;
+      }
+    }
+
     const fromModel = p.engagement_model;
     const wasActive = p.engagement_status === 'ACTIVE';
     await p.update(updates);
@@ -246,7 +312,13 @@ exports.updateEngagement = async (req, res) => {
     if (wasActive && updates.engagement_model && updates.engagement_model !== fromModel) {
       await require('../services/modelSwitch.service').recordAdminChange(p.user_id, fromModel, updates.engagement_model, req.user);
     }
-    res.json({ success: true, message: 'Engagement updated', data: p });
+    if (statusChanging) {
+      await onboarding.afterStatusChange(p, fromStatus, updates.engagement_status, {
+        actor: req.user, reason: override ? `OVERRIDE: ${String(b.override_reason).trim()}` : (reason || null),
+        override, missing: override ? missing : null, source: 'admin',
+      });
+    }
+    res.json({ success: true, message: override ? 'Engagement updated (activation override recorded)' : 'Engagement updated', data: p });
   } catch (err) { fail(res, 500, err.message); }
 };
 

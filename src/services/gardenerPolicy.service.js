@@ -103,6 +103,13 @@ const DEFAULT_POLICY = {
     min_gap_months: 3,
     notice_days: 15,
   },
+  // Onboarding gate, T&C e-signature, grievances (gardenerOnboarding.service).
+  onboarding: {
+    tnc_esign_required: 1,            // 1 = acceptance needs scroll-to-end + 4 boxes + OTP (Pack part B)
+    legacy_dispatch: 1,               // 1 = gardeners with no status yet get offers only once they accept the current T&C; 0 = ACTIVE only
+    grievance_ack_hours: 48,          // Terms §19
+    grievance_resolve_days: 15,
+  },
 };
 
 // Fields that must be STRICTLY positive (spec 12h: reject zero timeout etc.).

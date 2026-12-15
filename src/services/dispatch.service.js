@@ -101,7 +101,7 @@ async function rankedCandidates(booking, cfg, radiusKm, excludeIds) {
     const p = u.gardenerProfile;
 
     // Engagement-model availability rules (15 Dec ruling: fixed 9–6 by model).
-    if (['SUSPENDED', 'EXITED', 'PENDING'].includes(p.engagement_status)) continue;
+    if (!require('./gardenerOnboarding.service').isDispatchEligible(p, cfg)) continue; // ACTIVE (or legacy) + current T&C
     const model = p.engagement_status === 'ACTIVE' ? p.engagement_model : null;
     if (model === 'DAY_BASED') {
       const days = Array.isArray(p.available_days)

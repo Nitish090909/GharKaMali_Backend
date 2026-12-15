@@ -328,3 +328,24 @@ cron.schedule('30 10 * * *', async () => {
     if (r.escalated) console.log(`[CRON] Rating appeals overdue: ${r.escalated} escalated`);
   } catch (err) { console.error('[CRON] Rating appeal escalation error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
+
+// ── Gardener exits due today → EXITED, offers revoked, jobs re-dispatched
+// (policy §3 / 11.3) — daily 00:20 IST, again 09:05 in case of downtime.
+cron.schedule('20 0 * * *', async () => {
+  try {
+    const r = await require('./gardenerOnboarding.service').processDueExits();
+    if (r.applied) console.log(`[CRON] Gardener exits applied: ${r.applied}`);
+  } catch (err) { console.error('[CRON] Gardener exit run error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+cron.schedule('5 9 * * *', async () => {
+  try { await require('./gardenerOnboarding.service').processDueExits(); } // idempotent catch-up
+  catch (err) { console.error('[CRON] Gardener exit run error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// ── Gardener grievances past their ack/resolve deadline (Terms §19) — daily 11:00 IST
+cron.schedule('0 11 * * *', async () => {
+  try {
+    const r = await require('./gardenerOnboarding.service').sweepOverdueGrievances();
+    if (r.alerted) console.log(`[CRON] Gardener grievances overdue: ${r.alerted} alerted`);
+  } catch (err) { console.error('[CRON] Grievance sweep error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });

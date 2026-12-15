@@ -224,17 +224,89 @@ exports.adminLogin = async (req, res) => {
   }
 };
 
-// Gardener register
+// A phone row that only exists because /auth/send-otp was called once (an
+// unfinished customer signup) may become a gardener; anything else may not.
+const isPlaceholderCustomer = (u) => u && u.role === 'customer' && (!u.name || u.name === 'Customer') && !u.last_login;
+
+// POST /auth/gardener-register/send-otp { phone } — step 1 of registration
+// (policy 12a.1: OTP → profile and location → …). Creates no user row.
+exports.gardenerRegisterOtp = async (req, res) => {
+  try {
+    const phone = String(req.body?.phone || '');
+    if (!/^\d{10}$/.test(phone)) return res.status(400).json({ success: false, message: 'Invalid phone number' });
+    const existing = await User.findOne({ where: { phone } });
+    if (existing && existing.role === 'gardener') return res.status(409).json({ success: false, message: 'This number is already registered. Please log in.' });
+    if (existing && !isPlaceholderCustomer(existing)) return res.status(409).json({ success: false, message: 'This number belongs to another account type' });
+    if (isTestPhone(phone)) return res.json({ success: true, message: 'OTP sent successfully', data: {} });
+    const r = await require('../services/gardenerOnboarding.service').issueOtp({ phone, purpose: 'gardener_register', ip: clientIp(req) });
+    res.json({ success: true, message: 'OTP sent successfully', data: r });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+// Gardener register — step 2. Needs the OTP from step 1 and the home pin
+// (base location for dispatch distance, policy 5.1/12a.1). Returns a token so
+// the app continues straight into model → T&C → documents → payment; the
+// account goes live only when an admin activates it (activation gate).
 exports.gardenerRegister = async (req, res) => {
   try {
     const { name, phone, email, experience_years, bio, service_zone_ids } = req.body;
+    const onboarding = require('../services/gardenerOnboarding.service');
 
     const existing = await User.findOne({ where: { phone } });
-    if (existing) return res.status(400).json({ success: false, message: 'Phone already registered' });
+    if (existing && !isPlaceholderCustomer(existing)) return res.status(400).json({ success: false, message: 'Phone already registered' });
 
+    // Home pin (required) — the base location dispatch measures from.
+    const homeLat = Number(req.body.home_latitude ?? req.body.latitude);
+    const homeLng = Number(req.body.home_longitude ?? req.body.longitude);
+    const homeAddress = String(req.body.home_address ?? req.body.address ?? '').trim();
+    if (!Number.isFinite(homeLat) || !Number.isFinite(homeLng) || Math.abs(homeLat) > 90 || Math.abs(homeLng) > 180 || (homeLat === 0 && homeLng === 0)) {
+      return res.status(400).json({ success: false, message: 'Drop a pin on your home location (home_latitude, home_longitude)' });
+    }
+    if (homeAddress.length < 5) return res.status(400).json({ success: false, message: 'Home address is required' });
+    const pincode = req.body.home_pincode ?? req.body.pincode;
+    if (pincode && !/^\d{6}$/.test(String(pincode))) return res.status(400).json({ success: false, message: 'Pincode must be 6 digits' });
+    const upi = req.body.upi_id ? String(req.body.upi_id).trim() : null;
+    if (upi && !/^[\w.\-]{2,256}@[a-zA-Z][\w.\-]{1,64}$/.test(upi)) return res.status(400).json({ success: false, message: 'Invalid UPI ID (example: name@okbank)' });
+    const language = ['en', 'hi'].includes(String(req.body.preferred_language || req.body.language || '').toLowerCase())
+      ? String(req.body.preferred_language || req.body.language).toLowerCase() : null;
+
+    // Phone OTP (step 1). Test numbers keep their fixed OTP.
+    if (isTestPhone(phone)) {
+      if (String(req.body.otp) !== TEST_OTP()) return res.status(400).json({ success: false, message: 'Invalid OTP' });
+    } else {
+      try {
+        await onboarding.verifyOtp({ phone, purpose: 'gardener_register', otp: req.body.otp, reference: req.body.otp_reference });
+      } catch (e) { return res.status(e.status || 400).json({ success: false, message: e.message }); }
+    }
+
+    let geofenceId = null;
+    try { const gf = await resolveGeofence(homeLat, homeLng); if (gf) geofenceId = gf.id; } catch { /* optional */ }
     const referralCode = `GKM${phone.slice(-6)}`;
-    const user = await User.create({ name, phone, email, role: 'gardener', is_active: true, is_approved: false, referral_code: referralCode });
-    const profile = await GardenerProfile.create({ user_id: user.id, experience_years: experience_years || 0, bio: bio || '' });
+    const userFields = {
+      name, phone, email: email || null, role: 'gardener', is_active: true, is_approved: false,
+      latitude: homeLat, longitude: homeLng, address: homeAddress.slice(0, 500),
+      city: req.body.city ? String(req.body.city).slice(0, 100) : null, pincode: pincode ? String(pincode) : null,
+      ...(geofenceId ? { geofence_id: geofenceId } : {}),
+    };
+    let user;
+    if (existing) { await existing.update({ ...userFields, otp: null, otp_expires_at: null }); user = existing; }
+    else user = await User.create({ ...userFields, referral_code: referralCode });
+    const profile = await GardenerProfile.create({
+      user_id: user.id, experience_years: experience_years || 0, bio: bio || '',
+      engagement_status: 'PENDING', phone_verified_at: new Date(),
+      preferred_language: language, upi_id: upi,
+      id_proof_type: req.body.id_proof_type ? String(req.body.id_proof_type).slice(0, 50) : null,
+      id_proof_number: req.body.id_proof_number ? String(req.body.id_proof_number).trim().slice(0, 50) : null,
+      bank_account: req.body.bank_account ? String(req.body.bank_account).replace(/\s/g, '').slice(0, 30) : null,
+      bank_ifsc: req.body.bank_ifsc ? String(req.body.bank_ifsc).trim().toUpperCase().slice(0, 15) : null,
+      bank_name: req.body.bank_name ? String(req.body.bank_name).slice(0, 100) : null,
+    });
+    // 12h: duplicate ID / bank / UPI across gardeners → flagged for ops; it
+    // blocks activation until reviewed.
+    let identityReview = null;
+    try { identityReview = await onboarding.runIdentityCheck(user.id); } catch (e) { console.error('[register] identity check failed:', e.message); }
 
     // Referral capture (policy v1.1 §referrals): an existing gardener's code
     // links the two so the month-1/month-6 bonuses accrue automatically.
@@ -269,7 +341,19 @@ exports.gardenerRegister = async (req, res) => {
       if (req.files.id_proof) await profile.update({ id_proof_image: require('../services/privateFiles.service').refFor('id-proofs', req.files.id_proof[0].filename) });
     }
 
-    res.status(201).json({ success: true, message: 'Registration submitted. Awaiting admin approval.', data: { user_id: user.id, suggested_zones: service_zone_ids } });
+    const token = generateToken(user);
+    const userData = user.toJSON();
+    delete userData.password; delete userData.otp; delete userData.otp_expires_at;
+    userData.gardenerProfile = (await GardenerProfile.findOne({ where: { user_id: user.id } }))?.toJSON() || null;
+    res.status(201).json({
+      success: true,
+      message: 'Registration submitted. Complete your onboarding in the app.',
+      data: {
+        user_id: user.id, suggested_zones: service_zone_ids, token, user: userData,
+        onboarding_only: true,
+        identity_review: identityReview && identityReview.status === 'flagged' ? 'flagged' : null,
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -363,7 +447,13 @@ exports.gardenerLogin = async (req, res) => {
       await GardenerProfile.findOrCreate({ where: { user_id: user.id }, defaults: { experience_years: 1, bio: 'Demo account for testing & app review.' } });
     }
     if (!user) return res.status(404).json({ success: false, message: 'Gardener not found' });
-    if (!user.is_approved && !isTestLogin(phone, otp)) return res.status(403).json({ success: false, message: 'Account not yet approved' });
+    if (!user.is_active) return res.status(403).json({ success: false, message: 'Account is deactivated. Contact support.' });
+    // Not yet approved: still onboarding (policy 12a.1 — T&C, documents and
+    // payment happen in the app before activation), so a PENDING gardener may
+    // sign in; dispatch only ever offers jobs to approved, eligible gardeners.
+    const loginProfile = await GardenerProfile.findOne({ where: { user_id: user.id }, attributes: ['engagement_status'] });
+    const onboardingOnly = !user.is_approved && loginProfile && (loginProfile.engagement_status === 'PENDING' || loginProfile.engagement_status == null);
+    if (!user.is_approved && !onboardingOnly && !isTestLogin(phone, otp)) return res.status(403).json({ success: false, message: 'Account not yet approved' });
 
     if (isTestLogin(phone, otp)) {
       // designated test account — skip real OTP verification
@@ -383,7 +473,7 @@ exports.gardenerLogin = async (req, res) => {
     delete userData.password; delete userData.otp;
     userData.gardenerProfile = profile ? profile.toJSON() : null;
 
-    res.json({ success: true, data: { token, user: userData } });
+    res.json({ success: true, data: { token, user: userData, onboarding_only: !!onboardingOnly } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
