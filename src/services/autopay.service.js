@@ -38,6 +38,20 @@ async function activeMandate(userId) {
   });
 }
 
+// A setup the customer completed at checkout that the bank/UPI app hasn't
+// confirmed yet (token known, status still pending) — shown as "awaiting
+// confirmation" instead of "not set up".
+async function awaitingMandate(userId) {
+  return AutopayMandate.findOne({
+    where: { user_id: userId, status: 'pending', token_id: { [Op.ne]: null } },
+    order: [['id', 'DESC']],
+  });
+}
+
+// Gateway wording can mention "token"; the apps treat that word as an expired
+// session. Customer-facing text says "autopay mandate" instead.
+const customerSafe = (msg) => (msg ? String(msg).replace(/tokens?/gi, 'autopay mandate') : msg);
+
 // Reuse the customer's Razorpay customer id across mandates.
 async function ensureCustomer(user) {
   const prior = await AutopayMandate.findOne({ where: { user_id: user.id }, order: [['id', 'DESC']] });
@@ -59,6 +73,12 @@ async function startSetup(userId, method) {
   const user = await User.findByPk(userId);
   if (!user) { const e = new Error('User not found'); e.status = 404; throw e; }
   const rzp = getRazorpay();
+  // Setups abandoned at checkout (no token ever arrived) are closed so they
+  // don't pile up; a token-bearing pending one may still confirm, so keep it.
+  await AutopayMandate.update(
+    { status: 'failed' },
+    { where: { user_id: userId, status: 'pending', token_id: null } },
+  );
   let customerId, order;
   try {
     customerId = await ensureCustomer(user);
@@ -241,6 +261,6 @@ function publicView(m) {
 }
 
 module.exports = {
-  METHODS, activeMandate, startSetup, confirmSetup, onSetupPaymentCaptured, onTokenEvent,
+  METHODS, activeMandate, awaitingMandate, customerSafe, startSetup, confirmSetup, onSetupPaymentCaptured, onTokenEvent,
   cancelForUser, chargeRecurring, publicView, maxAmountPaise,
 };

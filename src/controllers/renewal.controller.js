@@ -4,7 +4,8 @@ const { Subscription, SubscriptionRenewal, User } = require('../models');
 const autopay = require('../services/autopay.service');
 const renewal = require('../services/subscriptionRenewal.service');
 
-const fail = (res, status, message) => res.status(status).json({ success: false, message });
+// Customer apps treat any error mentioning "token" as an expired session.
+const fail = (res, status, message) => res.status(status).json({ success: false, message: autopay.customerSafe(message) });
 
 async function ownSub(req, res) {
   const sub = await Subscription.findOne({ where: { id: req.params.id, customer_id: req.user.id } });
@@ -16,10 +17,11 @@ async function ownSub(req, res) {
 exports.getAutopay = async (req, res) => {
   try {
     const m = await autopay.activeMandate(req.user.id);
+    const waiting = m ? null : await autopay.awaitingMandate(req.user.id);
     res.json({
       success: true,
       data: {
-        autopay: autopay.publicView(m),
+        autopay: autopay.publicView(m || waiting),
         methods: autopay.METHODS,
         available: !!(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
         max_amount: autopay.maxAmountPaise() / 100,

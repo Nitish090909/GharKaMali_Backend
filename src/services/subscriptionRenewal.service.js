@@ -426,6 +426,7 @@ async function renewalStatus(sub) {
   });
   const amount = row ? Number(row.amount) : Number(sub.plan_snapshot?.total || sub.amount_paid || 0);
   const w = await walletSummary(sub.customer_id, amount);
+  const shownMandate = w.mandate || await autopay.awaitingMandate(sub.customer_id);
   return {
     auto_renew: !!sub.auto_renew,
     renews_on: addDays(ymd(sub.end_date), 1),
@@ -434,11 +435,11 @@ async function renewalStatus(sub) {
     renewal: row ? {
       id: row.id, status: row.status, period_start: row.period_start, period_end: row.period_end,
       visit_dates: row.visit_dates, amount: Number(row.amount), method: row.method,
-      last_error: row.last_error, attempts: row.attempts,
+      last_error: autopay.customerSafe(row.last_error), attempts: row.attempts,
     } : null,
     wallet_balance: w.balance,
     shortfall: w.shortfall,
-    autopay: autopay.publicView(w.mandate),
+    autopay: autopay.publicView(shownMandate),
   };
 }
 

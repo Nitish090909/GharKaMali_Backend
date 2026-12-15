@@ -179,7 +179,11 @@ exports.getMySubscriptions = async (req, res) => {
 
     const data = subscriptions.map(sub => {
       const plain = sub.toJSON();
-      plain.scheduled_visits_count = (plain.bookings || []).filter(b => b.status !== 'cancelled').length;
+      // Count only the current period's visits — renewed monthly plans keep
+      // every earlier month's bookings on the same subscription.
+      const inPeriod = (b) => (!plain.start_date || b.scheduled_date >= plain.start_date)
+        && (!plain.end_date || b.scheduled_date <= plain.end_date);
+      plain.scheduled_visits_count = (plain.bookings || []).filter(b => b.status !== 'cancelled' && inPeriod(b)).length;
       const upcoming = (plain.bookings || [])
         .filter(b => b.status !== 'cancelled' && b.scheduled_date >= todayIST())
         .sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date));
