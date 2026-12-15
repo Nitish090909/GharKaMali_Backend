@@ -1,12 +1,12 @@
 const { Product, ProductCategory, Order, OrderItem, Payment, Geofence, User, sequelize } = require('../models');
 const { Op } = require('sequelize');
 
-// Effective GST for a product: the CATEGORY's rate wins when set (Plants 0%,
-// Pots 18% — configured once per category in admin), else the product's own.
-// Works on model instances and toJSON() objects alike.
-const effectiveGst = (p) => (p.category && p.category.gst_rate != null)
-  ? Number(p.category.gst_rate)
-  : (Number(p.gst_rate) || 0);
+// Effective GST for a product: a GST-master rate on the product's own HSN
+// code wins (vermicompost 31010099 → 0%); else the CATEGORY's rate when set
+// (Plants 0%, Pots 18%); else the product's own. Works on model instances and
+// toJSON() objects alike. Call `await hsn.ready()` first in async handlers.
+const hsn = require('../services/hsnMaster.service');
+const effectiveGst = (p) => hsn.productGst(p);
 exports.effectiveGst = effectiveGst;
 
 // ─── PUBLIC SHOP ENDPOINTS ──────────────────────────────────────────────────
@@ -28,6 +28,7 @@ exports.getCategories = async (req, res) => {
 exports.getProducts = async (req, res) => {
   try {
     const { category, search, min_price, max_price, zone_id, geofence_id, sort } = req.query;
+    await hsn.ready();
     const pageNum = Math.max(1, parseInt(req.query.page) || 1);
     const lim = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 500);
     const where = { is_active: true };
@@ -135,6 +136,7 @@ exports.getProducts = async (req, res) => {
 // Get product detail
 exports.getProductDetail = async (req, res) => {
   try {
+    await hsn.ready();
     const product = await Product.findOne({
       where: { id: req.params.id, is_active: true },
       include: [{ model: ProductCategory, as: 'category' }]
@@ -200,12 +202,13 @@ exports.createOrder = async (req, res) => {
     let subtotal = 0;
     let gstAmount = 0;
     const orderItemsData = [];
+    await hsn.ready();
 
     // sum product items
     if (items && Array.isArray(items)) {
       for (const item of items) {
         const product = await Product.findByPk(item.product_id, {
-          include: [{ model: ProductCategory, as: 'category', attributes: ['gst_rate'] }],
+          include: [{ model: ProductCategory, as: 'category', attributes: ['gst_rate', 'hsn_code'] }],
         });
         if (!product || !product.is_active) {
           throw new Error(`Product ${item.product_id} is no longer available`);
@@ -215,10 +218,7 @@ exports.createOrder = async (req, res) => {
         subtotal += itemTotal;
         // GST is ALWAYS charged on products. apply_gst only means the customer
         // provided a GSTIN so the tax invoice carries it (input-credit claim).
-        const rate = effectiveGst(product); // category rate wins when set
-        if (rate > 0) {
-          gstAmount += (itemTotal * rate) / 100;
-        }
+        const rate = effectiveGst(product); // master HSN rate → category → product
         orderItemsData.push({
           product_id: product.id, quantity: item.quantity, price: finalPrice,
           gst_rate: rate, // snapshot — rate may change later
@@ -226,7 +226,6 @@ exports.createOrder = async (req, res) => {
         await product.decrement('stock_quantity', { by: item.quantity, transaction: t });
       }
     }
-    let totalAmount = subtotal + gstAmount;
 
     // sum service bookings
     let serviceTotal = 0;
@@ -235,28 +234,41 @@ exports.createOrder = async (req, res) => {
         serviceTotal += (parseFloat(service.price) || 0);
       }
     }
-    totalAmount = subtotal + gstAmount + serviceTotal;
 
-    // ── Apply discount coupon (against product subtotal) ─────────────────────
+    // ── Discount coupon (against product subtotal), taken off BEFORE GST ─────
+    // (16 Dec ruling, same as monthly plans and bookings): the discount is
+    // split over the items by value and GST is charged on each item's
+    // discounted value. The invoice re-splits it the same way (coupon_pre_tax).
     let discountAmount = 0;
     let appliedCouponCode = null;
+    let couponResult = null;
     if (coupon_code && String(coupon_code).trim()) {
       const { validateCoupon } = require('../utils/coupon');
-      const result = await validateCoupon(coupon_code, subtotal);
-      if (!result.ok) {
-        throw new Error(result.reason || 'Coupon could not be applied');
+      couponResult = await validateCoupon(coupon_code, subtotal);
+      if (!couponResult.ok) {
+        throw new Error(couponResult.reason || 'Coupon could not be applied');
       }
-      discountAmount = result.discount;
-      appliedCouponCode = result.coupon.code;
-      totalAmount = Math.max(0, totalAmount - discountAmount);
+      discountAmount = couponResult.discount;
+      appliedCouponCode = couponResult.coupon.code;
+    }
+    const { priceLines } = require('../utils/taxLines');
+    const pricedItems = priceLines(orderItemsData.map((it) => ({
+      gross: Math.round(it.price * it.quantity * 100) / 100, gst_rate: it.gst_rate,
+    })), discountAmount);
+    gstAmount = Math.round(pricedItems.reduce((s, l) => s + l.gst, 0) * 100) / 100;
+    const itemsNet = pricedItems.reduce((s, l) => s + l.total, 0);
+    let totalAmount = Math.max(0, Math.round((itemsNet + serviceTotal) * 100) / 100);
+    if (couponResult) {
+      const result = couponResult;
       // Atomically claim one redemption inside the transaction. The conditional
       // WHERE closes the race where two concurrent orders both pass the limit
       // check — the row lock serializes them and only one can increment.
-      const [updateRes] = await sequelize.query(
+      // BULKUPDATE → affected-row count on both MySQL and sqlite.
+      const claimed = await sequelize.query(
         'UPDATE coupons SET usage_count = usage_count + 1 WHERE id = :id AND (usage_limit IS NULL OR usage_count < usage_limit)',
-        { replacements: { id: result.coupon.id }, transaction: t }
+        { replacements: { id: result.coupon.id }, transaction: t, type: require('sequelize').QueryTypes.BULKUPDATE }
       );
-      if ((updateRes?.affectedRows ?? 0) === 0) {
+      if (!claimed) {
         throw new Error('This coupon has just reached its usage limit. Please remove it and try again.');
       }
     }
@@ -287,6 +299,7 @@ exports.createOrder = async (req, res) => {
       billing_business_name: billing_business_name || null,
       coupon_code: appliedCouponCode,
       discount_amount: discountAmount,
+      coupon_pre_tax: true,
     }, { transaction: t });
 
     // Create Order Items

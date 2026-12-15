@@ -22,7 +22,7 @@ const {
   ManualInvoice, Booking, Subscription, ServicePlan, Geofence, GardenerZone,
   GardenerProfile, User, BookingLog, Product, ProductCategory, AddOnService, sequelize,
 } = require('../models');
-const { hsnForProduct } = require('../config/invoice.config');
+const hsnMaster = require('../services/hsnMaster.service');
 const { nowIST, todayIST } = require('../utils/time');
 const notificationService = require('../services/notification.service');
 const { notify: pushNotify } = require('../services/push.service');
@@ -122,6 +122,7 @@ async function priceProductInvoice(line_items) {
     throw badRequest('At least one line item is required for a product invoice');
   }
   const items = [];
+  await hsnMaster.ready();
   for (const l of line_items) {
     const qty = Number(l.qty);
     if (!Number.isInteger(qty) || qty < 1) {
@@ -130,11 +131,11 @@ async function priceProductInvoice(line_items) {
     let name = String(l.name || '').trim();
     let unitPrice = Number(l.amount);
     let gstRate = Number(l.gst_rate);
-    let categoryName = '';
     let productId = null;
+    let productRow = null;
     if (l.product_id) {
       const product = await Product.findByPk(l.product_id, {
-        include: [{ model: ProductCategory, as: 'category', attributes: ['name', 'gst_rate'] }],
+        include: [{ model: ProductCategory, as: 'category', attributes: ['name', 'gst_rate', 'hsn_code'] }],
       });
       if (!product) {
         throw Object.assign(new Error(`Product ${l.product_id} not found`), { httpStatus: 404 });
@@ -142,11 +143,10 @@ async function priceProductInvoice(line_items) {
       productId = product.id;
       name = product.name;
       unitPrice = Number(product.price) || 0;
-      // Category GST wins when set (Plants 0%, Pots 18%), else the product's own.
-      gstRate = product.category?.gst_rate != null
-        ? Number(product.category.gst_rate)
-        : (Number(product.gst_rate) || 0);
-      categoryName = product.category?.name || '';
+      // GST-master rate on the product's HSN wins, then the category rate
+      // (Plants 0%, Pots 18%), else the product's own.
+      gstRate = hsnMaster.productGst(product);
+      productRow = product;
     }
     if (!name) throw badRequest('Each line item needs a name');
     if (!Number.isFinite(unitPrice) || unitPrice < 0) {
@@ -155,7 +155,8 @@ async function priceProductInvoice(line_items) {
     if (!PRODUCT_GST_RATES.includes(gstRate)) {
       throw badRequest(`Line "${name}": gst_rate must be one of ${PRODUCT_GST_RATES.join(', ')}`);
     }
-    const { hsn, unit } = hsnForProduct(name, categoryName);
+    // HSN from the GST master (product → category → logged name guess).
+    const { hsn, unit } = hsnMaster.productHsn(productRow ? productRow.get({ plain: true }) : { name });
     items.push({ product_id: productId, name, amount: round2(unitPrice), qty, gst_rate: gstRate, hsn, unit });
   }
   const subtotal = round2(items.reduce((s, it) => s + round2(it.amount * it.qty), 0));
@@ -345,11 +346,11 @@ exports.createManualInvoice = async (req, res) => {
             items = [{ name: `On-Demand Gardener Visit (${plants} plants — custom quote)`, amount: 0 }];
           } else {
             items = [{ name: `On-Demand Gardener Visit (${q.plants} plants)`, amount: q.service.amount }];
-            // Vermicompost is goods (organic fertilizer, HSN 3101) at 5% GST,
-            // not the service slab — unless the admin chose No GST (0).
+            // Vermicompost is goods (unbranded organic manure, HSN 31010099),
+            // taxed at the GST-master rate (0% — 16 Dec ruling), never the service slab.
             if (q.vermicompost) items.push({
               name: `Vermicompost (${q.vermicompost.kg} kg)`, amount: q.vermicompost.amount,
-              gst_rate: serviceGstRate === 0 ? 0 : 5, hsn: '3101', unit: 'Pack',
+              gst_rate: serviceGstRate === 0 ? 0 : q.vermicompost.gst_rate, hsn: q.vermicompost.hsn, unit: 'Pack',
             });
             for (const s of q.surcharges) {
               items.push({ name: `Surcharge: ${s.name}${s.type === 'percentage' ? ` (${s.value}% of service)` : ''}`, amount: s.amount });

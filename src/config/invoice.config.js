@@ -43,42 +43,20 @@ const FOOTER_BADGES = [
 ];
 
 // ── HSN / SAC codes ──────────────────────────────────────────────────────────
-// Source of truth: "GharKaMali GST/HSN/SAC Master for Developers" (CA-approved).
-//   Gardening & Plant Maintenance Service .. SAC 998597 (18%) — On-Demand visits + Monthly plans
-//   Landscape Design Consultancy ........... SAC 998328 (18%) — Green Makeover invoices
-//   Plastic pots ........................... HSN 3926   (18%)
-//   Ceramic pots ........................... HSN 6912   (18%)
-//   Vermicompost / organic manure .......... HSN 31010099
-//   Live plants / saplings ................. HSN 0602
-// Services use a SAC; goods use an HSN. Products are mapped by category + name
-// (lowercased, substring match) since the Product model has no hsn_code column.
+// Source of truth: "GharKaMali GST/HSN/SAC Master for Developers" (CA-approved),
+// now held in the admin-editable `hsn_master` table — see
+// services/hsnMaster.service.js (services by service type, vermicompost
+// 31010099 at 0%, products by their own / their category's hsn_code).
+// These two constants are only last-resort fallbacks for that service.
 const SERVICE_SAC = '998597';          // Gardening / plant maintenance (on-demand + plans)
-const LANDSCAPE_SAC = '998328';        // Landscape design consultancy (Green Makeover)
-// This is a PLANT store: an unmatched product name is almost always a botanical
-// name ("Monstera", "Areca Palm"), so unknown items default to live plants.
-const DEFAULT_PRODUCT_HSN = '0602';
+const LANDSCAPE_SAC = '998328';        // Landscape design consultancy (design / setups / Green Makeover)
 
-// Specific keywords first; the broad 'plant' match comes LAST so "Plant Food"
-// still resolves to fertilizer and "Plant Pruner" to tools, not to live plants.
-const HSN_BY_CATEGORY = [
-  { match: ['plastic pot', 'plastic'], hsn: '3926', unit: 'Nos' },
-  { match: ['ceramic', 'clay pot', 'terracotta'], hsn: '6912', unit: 'Nos' },
-  { match: ['compost', 'vermicompost', 'fertilizer', 'manure'], hsn: '31010099', unit: 'Pack' },
-  { match: ['seed'], hsn: '1209', unit: 'Pack' },
-  { match: ['tool', 'pruner', 'cutter', 'shear'], hsn: '8201', unit: 'Nos' },
-  { match: ['soil', 'cocopeat', 'peat'], hsn: '2703', unit: 'Pack' },
-  { match: ['pesticide', 'insecticide'], hsn: '3808', unit: 'Pack' },
-  { match: ['plant', 'sapling', 'live'], hsn: '0602', unit: 'Nos' },
-];
-
-
-// Resolve HSN + unit for a product using its category and/or name.
+// Kept for older callers: HSN + unit for a product name via the GST master.
+// No silent "live plants" default any more — an unmatched name returns ''
+// and is logged so the code gets set in admin.
 function hsnForProduct(productName = '', categoryName = '') {
-  const hay = `${categoryName} ${productName}`.toLowerCase();
-  for (const row of HSN_BY_CATEGORY) {
-    if (row.match.some((m) => hay.includes(m))) return { hsn: row.hsn, unit: row.unit };
-  }
-  return { hsn: DEFAULT_PRODUCT_HSN, unit: 'Nos' };
+  const r = require('../services/hsnMaster.service').productHsn({ name: productName, category: { name: categoryName } });
+  return { hsn: r.hsn, unit: r.unit };
 }
 
 // ── GST state codes (Place of Supply) ────────────────────────────────────────
@@ -182,7 +160,7 @@ function formatInvoiceNumber(seq, date = new Date(), channel = 'ONL', prefix) {
 
 module.exports = {
   COMPANY, BANK, TERMS, FOOTER_BADGES,
-  SERVICE_SAC, LANDSCAPE_SAC, DEFAULT_PRODUCT_HSN, hsnForProduct,
+  SERVICE_SAC, LANDSCAPE_SAC, hsnForProduct,
   STATE_CODES, placeOfSupply, title,
   amountInWords, financialYear, formatInvoiceNumber, formatInvoiceNumberFromParts,
 };
