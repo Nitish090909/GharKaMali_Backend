@@ -140,6 +140,16 @@ const booking = {
     intInRange('preferred_gardener_id', { min: 1, optional: true }),
     text('customer_notes', { max: 1000, optional: true }),
     text('coupon_code', { max: 40, optional: true }),
+    // Dec 2026: what is booked (config/serviceTypes.js slug), add-on
+    // quantities, store products in the same booking, locality for pincodes
+    // shared between zones.
+    body('service_type').optional({ values: 'falsy' }).isString().isLength({ max: 50 }).withMessage('service_type must be a service slug'),
+    body('addons').optional({ values: 'falsy' }).isArray({ max: 20 }).withMessage('addons must be an array (max 20)'),
+    body('addons.*.quantity').optional({ values: 'null' }).isInt({ min: 1, max: 50 }).withMessage('addons[].quantity must be 1-50'),
+    body('products').optional({ values: 'falsy' }).isArray({ max: 30 }).withMessage('products must be an array (max 30)'),
+    body('products.*.product_id').optional().isInt({ min: 1 }).withMessage('products[].product_id must be a positive integer'),
+    body('products.*.quantity').optional().isInt({ min: 1, max: 100 }).withMessage('products[].quantity must be 1-100'),
+    text('locality', { max: 120, optional: true }),
   ],
   cancel: [
     intInRange('booking_id', { min: 1 }),
@@ -256,6 +266,7 @@ const product = {
     text('description', { max: 1000, optional: true }),
     text('badge', { max: 80, optional: true }),
     text('icon_key', { max: 40, optional: true }),
+    body('hsn_code').optional({ values: 'falsy' }).trim().matches(/^\d{4,8}$/).withMessage('hsn_code must be a 4–8 digit HSN code'),
   ],
   bulkImport: [
     body('products').isArray({ min: 1, max: 5000 }).withMessage('products must be a non-empty array (max 5000)'),
@@ -268,6 +279,7 @@ const product = {
     text('description', { max: 500, optional: true }),
     // Category-level GST: overrides every product's own rate when set.
     enumIn('gst_rate', [0, 5, 12, 18, 28], { optional: true }),
+    body('hsn_code').optional({ values: 'falsy' }).trim().matches(/^\d{4,8}$/).withMessage('hsn_code must be a 4–8 digit HSN code'),
   ],
 };
 
@@ -357,6 +369,13 @@ const admin = {
     amount('price', { min: 0, max: 100000 }),
     intInRange('duration_mins', { min: 1, max: 1440, optional: true }),
     text('description', { max: 500, optional: true }),
+    text('terms', { max: 4000, optional: true }),
+    body('service_key').optional({ values: 'falsy' }).matches(/^[a-z0-9_]{2,40}$/).withMessage('service_key: lowercase letters, digits, _'),
+    amount('standalone_price', { min: 0, max: 100000, optional: true }),
+    intInRange('max_quantity', { min: 1, max: 50, optional: true }),
+    text('unit', { max: 20, optional: true }),
+    body('hsn_code').optional({ values: 'falsy' }).trim().matches(/^\d{4,8}$/).withMessage('hsn_code must be a 4–8 digit HSN/SAC code'),
+    enumIn('gst_rate', [0, 5, 12, 18, 28, '0', '5', '12', '18', '28'], { optional: true }),
   ],
   zone: [
     text('name', { min: 2, max: 100 }),

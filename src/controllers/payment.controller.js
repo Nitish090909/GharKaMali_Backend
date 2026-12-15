@@ -138,6 +138,10 @@ async function fulfillEntity(type, id) {
     // Conditional flip so the verify call and the webhook (which can both
     // land) announce the booking exactly once.
     const [flipped] = await Booking.update({ payment_status: 'paid' }, { where: { id, payment_status: { [require('sequelize').Op.ne]: 'paid' } } });
+    // Store products bought with the visit: take them from stock now that the
+    // money is real (idempotent per line; a short line alerts ops, never refuses).
+    try { await require('../services/bookingPricing.service').commitBookingProducts(id); }
+    catch (e) { console.error('[booking] product stock commit failed:', e.message); }
     if (flipped > 0) {
       // Booking confirmed / gardener alerts are held until the money is real.
       require('./booking.controller').announceBooking(id)
@@ -223,6 +227,7 @@ async function cancelEntity(type, id) {
     const [affected] = await Booking.update({ status: 'cancelled' }, { where: { id, payment_status: 'pending' } });
     if (affected) {
       await releaseCoupon(b?.coupon_code);
+      await require('../services/bookingPricing.service').releaseBookingProducts(id).catch(() => {});
       notifyBookingVoided(id); // fire-and-forget
     }
   } else if (type === 'subscription') {
@@ -363,6 +368,11 @@ exports.createRazorpayOrder = async (req, res) => {
     let notes = null;
     const combined = Array.isArray(fulfill) && fulfill.length > 0;
 
+    // A booking whose price was revised by ops (booking-specific surcharge)
+    // can't be paid until the customer accepts the new total.
+    const bookingIds = combined ? fulfill.filter((e) => e && e.type === 'booking').map((e) => e.id) : (type === 'booking' && booking_id ? [booking_id] : []);
+    for (const bid of bookingIds) await require('../services/bookingPricing.service').assertBookingPayable(bid);
+
     if (combined) {
       // Combined cart — sum the authoritative amount of every entity.
       for (const e of fulfill) {
@@ -476,7 +486,10 @@ exports.createRazorpayOrder = async (req, res) => {
         prefill: { name: user?.name || '', email: user?.email || '', contact: user?.phone || '' }
       }
     });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+  } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, message: err.message, ...(err.body || {}) });
+    res.status(500).json({ success: false, message: err.message });
+  }
 };
 
 // 2) Verify the signature returned by Razorpay Checkout, then fulfill.

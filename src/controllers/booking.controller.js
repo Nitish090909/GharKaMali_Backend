@@ -208,7 +208,8 @@ exports.createBooking = async (req, res) => {
       service_address, service_latitude, service_longitude,
       flat_no, building, area, landmark, city, state, pincode,
       plant_count, plan_id, customer_notes, preferred_gardener_id, payment_method,
-      is_instant, coupon_code, vermicompost_kg, expected_total
+      is_instant, coupon_code, vermicompost_kg, expected_total,
+      service_type, products, locality
     } = req.body;
 
     // Instant booking — server-side computes the slot. The client cannot pick
@@ -235,26 +236,34 @@ exports.createBooking = async (req, res) => {
       label: building || area || 'Home'
     });
 
-    const activeZoneId = geofence_id || zone_id;
-    // The service zone (resolved from the address's map location) decides the
-    // price list. An unknown or switched-off zone never borrows another
-    // zone's prices.
-    const zone = activeZoneId ? await Geofence.findByPk(activeZoneId) : null;
-    if (!zone || !zone.is_active) {
-      return res.status(404).json({ success: false, code: 'ZONE_NOT_SERVICEABLE', message: "We don't serve this address yet. Please choose a supported service area or contact support." });
-    }
-    const surge = parseFloat(zone.surge_multiplier) || 1.0; // logged only (not a price input)
-
-    // ── One-time service pricing (services/oneTimePricing.js) ────────────────
-    // plant_count is the EXACT number of plants (minimum 10 — older clients
-    // send 0 for "up to 10", which prices as 10). Zone base price covers the
-    // first 10; each interval's per-plant rate applies only to the plants in
-    // that interval; rounded to the nearest rupee once. Vermicompost and
-    // admin surcharges are separate lines. The server is authoritative.
+    // ── One-time pricing (services/bookingPricing.service.js) ────────────────
+    // The service zone is resolved server-side: the address pincode (admin
+    // pincode map) → the map pin → the zone the client sent. An unknown or
+    // switched-off zone never borrows another zone's prices. The plant-count
+    // slab (or the catalogue price for a standalone service), add-ons with
+    // quantity, vermicompost, surcharges and store products are separate
+    // lines, each with its own GST; a coupon comes off BEFORE GST.
     const pricingEngine = require('../services/oneTimePricing');
-    const zonePricing = pricingEngine.zonePricing(zone);
-    const totalPlants = Math.max(pricingEngine.MIN_PLANTS, parseInt(plant_count) || 0);
+    const bookingPricing = require('../services/bookingPricing.service');
     const serviceDate = scheduled_date || pricingEngine.todayIST();
+    let priced;
+    try {
+      priced = await bookingPricing.priceBooking({
+        geofence_id, zone_id, pincode, locality: locality || area,
+        lat: service_latitude, lng: service_longitude,
+        plant_count, vermicompost_kg, addons: req.body.addons, products, service_type, customer_notes,
+        date: serviceDate, coupon_code,
+      });
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ success: false, message: e.message, ...(e.body || {}) });
+      throw e;
+    }
+    const zone = priced.zone;
+    const activeZoneId = zone.id;
+    const surge = parseFloat(zone.surge_multiplier) || 1.0; // logged only (not a price input)
+    const zonePricing = priced.pricing;
+    const quote = priced.quote;
+    const totalPlants = quote.plants;
 
     // (Wallet balance is checked authoritatively inside the transaction below,
     //  against the full GST-inclusive total with the user row locked.)
@@ -268,80 +277,33 @@ exports.createBooking = async (req, res) => {
       }
     }
 
-    // Calculate addon total before creating booking
-    const { addons } = req.body;
-    let addonTotal = 0;
-    let resolvedAddons = [];
-    if (Array.isArray(addons) && addons.length > 0) {
-      const addonIds = addons.map(a => a.addon_id).filter(Boolean);
-      const addonServices = await AddOnService.findAll({ where: { id: addonIds, is_active: true } });
-      resolvedAddons = addonServices.map(svc => {
-        const req_addon = addons.find(a => Number(a.addon_id) === Number(svc.id));
-        const qty = (req_addon && req_addon.quantity) || 1;
-        addonTotal += parseFloat(svc.price) * qty;
-        return { addon_id: svc.id, quantity: qty, price: parseFloat(svc.price) };
-      });
-    }
-
-    let quote;
-    try {
-      quote = pricingEngine.buildQuote({
-        pricing: zonePricing,
-        plantCount: totalPlants,
-        vermicompostKg: vermicompost_kg,
-        surcharges: await pricingEngine.getActiveSurcharges(),
-        date: serviceDate,
-        addonTotal,
-      });
-    } catch (e) {
-      if (e.httpStatus) return res.status(e.httpStatus).json({ success: false, message: e.message });
-      throw e;
-    }
-    if (!quote.ok) {
-      return res.status(400).json({
-        success: false,
-        code: 'CUSTOM_QUOTE',
-        max_plants: quote.max_plants,
-        message: `For more than ${quote.max_plants} plants we prepare a custom quote — please contact us on WhatsApp at +91 96437 01701.`,
-      });
-    }
-    const baseAmount = quote.service.amount; // gardening service charge (pre-GST)
-
-    // GST is added on top per rate: 18% on the service + add-ons + surcharges,
-    // 5% on vermicompost (HSN 3101 fertilizer). total_amount is GST-inclusive;
-    // the tax invoice derives the tax split from it.
-    const preGstBase = quote.subtotal;
-    let grandTotal = quote.total;
-
-    // ── Discount coupon (scope 'booking') ───────────────────────────────────
-    // Validated against the pre-GST base (min-order + percentage math), then
-    // subtracted from the GST-inclusive total — same as shop orders. The usage
-    // slot is claimed atomically inside the transaction below.
-    let discountAmount = 0;
-    let appliedCoupon = null;
-    if (coupon_code && String(coupon_code).trim()) {
-      const { validateCoupon } = require('../utils/coupon');
-      const result = await validateCoupon(coupon_code, preGstBase, 'booking');
-      if (!result.ok) {
-        return res.status(400).json({ success: false, message: result.reason || 'Coupon could not be applied' });
-      }
-      discountAmount = result.discount;
-      appliedCoupon = result.coupon;
-      grandTotal = Math.max(0, Math.round((grandTotal - discountAmount) * 100) / 100);
-    }
+    const baseAmount = quote.service.amount; // service charge (pre-coupon, pre-GST)
+    // total_amount is GST-inclusive and already net of the coupon (taken off
+    // before GST). pricing_snapshot.lines holds the per-line tax the invoice prints.
+    const grandTotal = quote.total;
+    const discountAmount = quote.discount_amount;
+    const appliedCoupon = priced.coupon; // usage slot claimed atomically in the transaction below
 
     // The customer must see the final amount before paying. Current website /
     // app builds send the total they displayed; if prices changed meanwhile
     // (zone switch, new surcharge, rate update) refuse with the fresh quote so
     // they can review it. (Older builds don't send expected_total.)
-    if (expected_total !== undefined && expected_total !== null && expected_total !== '' &&
-        Math.abs(Number(expected_total) - grandTotal) > 1) {
-      return res.status(409).json({
-        success: false,
-        code: 'PRICE_CHANGED',
-        message: `The price for this visit has been updated to ₹${grandTotal.toFixed(0)}. Please review the new total and confirm again.`,
-        data: { ...quote, discount_amount: discountAmount, total: grandTotal },
-      });
+    // Transition (Dec 2026): builds released before the coupon-before-GST and
+    // 0%-vermicompost rulings show a total that is higher by up to 18% of the
+    // coupon + 5% of the vermicompost. Charging LESS than shown within exactly
+    // that gap is accepted; any other difference — and anything higher than
+    // shown — is refused with the fresh quote.
+    if (expected_total !== undefined && expected_total !== null && expected_total !== '') {
+      const shown = Number(expected_total);
+      const legacyGap = 1 + 0.18 * discountAmount + 0.05 * (quote.vermicompost ? quote.vermicompost.amount : 0);
+      if (grandTotal > shown + 1 || grandTotal < shown - legacyGap) {
+        return res.status(409).json({
+          success: false,
+          code: 'PRICE_CHANGED',
+          message: `The price for this visit has been updated to ₹${grandTotal.toFixed(0)}. Please review the new total and confirm again.`,
+          data: bookingPricing.publicQuote(priced),
+        });
+      }
     }
 
     // ── Gardener assignment + booking creation are done inside a single DB
@@ -409,11 +371,12 @@ exports.createBooking = async (req, res) => {
         // Atomically claim one coupon redemption. The conditional WHERE closes
         // the race where two concurrent bookings both pass the limit check.
         if (appliedCoupon) {
-          const [updateRes] = await sequelize.query(
+          // BULKUPDATE → affected-row count on both MySQL and sqlite.
+          const claimed = await sequelize.query(
             'UPDATE coupons SET usage_count = usage_count + 1 WHERE id = :id AND (usage_limit IS NULL OR usage_count < usage_limit)',
-            { replacements: { id: appliedCoupon.id }, transaction: t }
+            { replacements: { id: appliedCoupon.id }, transaction: t, type: require('sequelize').QueryTypes.BULKUPDATE }
           );
-          if ((updateRes?.affectedRows ?? 0) === 0) {
+          if (!claimed) {
             const e = new Error('This coupon has just reached its usage limit. Please remove it and try again.');
             e.httpStatus = 400;
             throw e;
@@ -437,13 +400,16 @@ exports.createBooking = async (req, res) => {
           service_address,
           service_latitude,
           service_longitude,
-          plant_count: totalPlants,   // exact plants to be serviced (min 10)
+          plant_count: totalPlants,   // exact plants to be serviced (min 1)
           extra_plants: 0,            // set later only if the gardener finds more plants at the visit
-          base_amount: baseAmount,    // gardening service charge (pre-GST)
+          base_amount: baseAmount,    // service charge (pre-coupon, pre-GST)
           vermicompost_kg: quote.vermicompost ? quote.vermicompost.kg : null,
           vermicompost_amount: quote.vermicompost ? quote.vermicompost.amount : 0,
           surcharge_amount: quote.surcharge_total,
           surcharge_details: quote.surcharges.length ? quote.surcharges : null,
+          product_amount: quote.product_total,
+          service_type: priced.serviceType,
+          coupon_pre_tax: true,
           pricing_snapshot: pricingEngine.pricingSnapshot(zonePricing, quote),
           total_amount: grandTotal,
           coupon_code: appliedCoupon ? appliedCoupon.code : null,
@@ -452,9 +418,23 @@ exports.createBooking = async (req, res) => {
           payment_status: payment_method === 'wallet' ? 'paid' : 'pending'
         }, { transaction: t });
 
-        // Create BookingAddOn records
-        if (resolvedAddons.length > 0) {
-          await BookingAddOn.bulkCreate(resolvedAddons.map(a => ({ booking_id: created.id, ...a })), { transaction: t });
+        // Add-on lines: unit price + quantity (line total = price × quantity).
+        if (quote.addons.length > 0) {
+          await BookingAddOn.bulkCreate(quote.addons.map(a => ({
+            booking_id: created.id, addon_id: a.addon_id, quantity: a.quantity, price: a.unit_price,
+          })), { transaction: t });
+        }
+        // Store products bought with the visit. Stock is taken when the
+        // booking is paid: right now for wallet, at Razorpay confirmation otherwise.
+        if (quote.products.length > 0) {
+          const { BookingProduct } = require('../models');
+          await BookingProduct.bulkCreate(quote.products.map(p => ({
+            booking_id: created.id, product_id: p.product_id, name: p.name, quantity: p.quantity,
+            unit_price: p.unit_price, line_total: p.line_total, gst_rate: p.gst_rate, hsn_code: p.hsn || null,
+          })), { transaction: t });
+          if (payment_method === 'wallet') {
+            await bookingPricing.commitBookingProducts(created.id, { transaction: t, strict: true });
+          }
         }
 
         // Deduct from the wallet ledger if wallet payment (full total incl. addons).
@@ -510,15 +490,26 @@ exports.createBooking = async (req, res) => {
     const out = booking.get({ plain: true });
     out.price_breakdown = {
       plants: quote.plants,
+      service_type: priced.serviceType,
+      pricing_mode: quote.pricing_mode,
       service_amount: quote.service.amount,
+      slab: quote.service.slab,
       vermicompost: quote.vermicompost,
+      addons: quote.addons,
       addon_total: quote.addon_total,
+      products: quote.products,
+      product_total: quote.product_total,
       surcharges: quote.surcharges,
       surcharge_total: quote.surcharge_total,
       subtotal: quote.subtotal,
-      gst_amount: quote.gst_amount,
       discount_amount: discountAmount,
+      coupon_pre_tax: true,
+      taxable_total: quote.taxable_total,
+      gst_breakup: quote.gst_breakup,
+      gst_amount: quote.gst_amount,
       total: grandTotal,
+      lines: quote.lines,
+      zone: { id: zone.id, name: zone.name, source: priced.zoneSource },
     };
     res.status(201).json({ success: true, message: 'Booking created', data: out });
   } catch (err) {
@@ -616,6 +607,7 @@ exports.getBookingDetail = async (req, res) => {
         { model: ServiceZone, as: 'zone' },
         { model: BookingTracking, as: 'tracking', order: [['created_at', 'DESC']], limit: 1, separate: true },
         { model: BookingAddOn, as: 'addons', include: [{ model: AddOnService, as: 'addon' }] },
+        { model: require('../models').BookingProduct, as: 'products' },
         { model: BookingTimeAddon, as: 'timeAddons' },
         { model: Geofence, as: 'geofenceRef', attributes: ['id', 'name', 'visit_minutes', 'time_addon_minutes', 'time_addon_price'] }
       ]
@@ -630,6 +622,17 @@ exports.getBookingDetail = async (req, res) => {
 
     const data = booking.toJSON();
     if (access !== 'gardener') Object.assign(data, (await require('./tip.controller').tipStatusForBookings([booking.id]))[booking.id]);
+    // Add-on lines: price is the unit price; line_total = price × quantity.
+    for (const a of data.addons || []) {
+      a.unit_price = Number(a.price);
+      a.line_total = Math.round(Number(a.price) * (Number(a.quantity) || 1) * 100) / 100;
+    }
+    // Price change awaiting the customer (booking-specific surcharge).
+    const rev = require('../services/bookingPricing.service').revisionOf(booking);
+    if (rev) {
+      const { snapshot, ...summary } = rev;
+      data.price_revision = summary;
+    }
     if (access !== 'staff') {
       // Customers and gardeners see only the other party's public details:
       // never the gardener's bank, ID-proof or salary fields.
@@ -957,23 +960,47 @@ exports.updateBookingStatus = async (req, res) => {
       }
 
       if (extra_plants > 0) {
-        // Extra plants found at the visit are billed progressively with the
-        // SAME rates the customer was quoted (the booking's pricing snapshot;
-        // the zone's current table for older bookings): the difference between
-        // the service charge for the new total and for the plants booked.
-        // Past the last interval its rate continues (a visit can't be refused).
+        // Extra plants found at the visit (16 Dec ruling): slab price for the
+        // new total minus the slab price for the plants booked — using the
+        // slab table frozen on the booking (the zone's current table for
+        // bookings priced before the slab change). Past the last range the
+        // last price holds (a visit can't be refused) and ops are told to quote.
         const pricingEngine = require('../services/oneTimePricing');
         const snap = pricingEngine.parseJson(booking.pricing_snapshot);
-        const zoneRow = snap ? null : await Geofence.findByPk(booking.geofence_id || booking.zone_id);
-        const rates = snap ? pricingEngine.zonePricing({ id: snap.zone_id, base_price: snap.base_price, plant_rate_intervals: snap.intervals })
-                           : pricingEngine.zonePricing(zoneRow || {});
-        const charge = (n) => pricingEngine.serviceCharge(n, rates, { extendBeyondMax: true }).amount;
+        const v2 = !!booking.coupon_pre_tax && snap && snap.version === 2;
+        const zoneRow = v2 ? null : await Geofence.findByPk(booking.geofence_id || booking.zone_id);
+        const rates = v2 ? pricingEngine.zonePricing({ id: snap.zone_id, plant_price_slabs: snap.slabs })
+                         : pricingEngine.zonePricing(zoneRow || {});
+        const charge = (n) => pricingEngine.serviceCharge(n, rates, { extendBeyondMax: true });
         const booked = Math.max(pricingEngine.MIN_PLANTS, parseInt(booking.plant_count) || 0);
         const found = parseInt(extra_plants, 10) || 0; // multipart sends strings
-        const extraAmt = Math.max(0, charge(booked + found) - charge(booked));
+        const after = charge(booked + found);
+        const extraAmt = Math.max(0, after.amount - charge(booked).amount);
         updates.extra_plants = found;
         updates.extra_amount = extraAmt;
-        updates.total_amount = parseFloat(booking.total_amount) + extraAmt;
+        if (v2 && extraAmt > 0) {
+          // GST on top at the service rate, and an invoice line of its own.
+          const svc = (snap.lines || []).find((l) => l.kind === 'service') || {};
+          const rate = svc.gst_rate != null ? Number(svc.gst_rate) : 18;
+          const gst = Math.round(extraAmt * rate) / 100;
+          const line = {
+            kind: 'extra_plants', ref: found,
+            description: `Extra plants found at the visit (${booked} → ${booked + found} plants)`,
+            hsn: svc.hsn || '998597', unit: 'Nos', qty: 1, unit_price: extraAmt, gross: extraAmt,
+            discount: 0, taxable: extraAmt, gst_rate: rate, gst, total: Math.round((extraAmt + gst) * 100) / 100,
+          };
+          updates.pricing_snapshot = { ...snap, lines: [...(snap.lines || []).filter((l) => l.kind !== 'extra_plants'), line] };
+          updates.total_amount = Math.round((parseFloat(booking.total_amount) + line.total) * 100) / 100;
+        } else {
+          updates.total_amount = parseFloat(booking.total_amount) + extraAmt;
+        }
+        if (after.beyond_max) {
+          require('../services/notification.service').notifyAdmins({
+            title: 'Extra plants beyond the price table',
+            body: `Booking ${booking.booking_number}: ${booked + found} plants found — above the ${after.max_plants}-plant table. Quote the difference manually.`,
+            type: 'warning', data: { booking_id: booking.id },
+          }).catch(() => {});
+        }
       }
 
       if (req.files) {
@@ -1207,6 +1234,10 @@ exports.cancelBooking = async (req, res) => {
     }
 
     await booking.update({ status: 'cancelled', cancellation_reason: reason });
+
+    // Store products bought with the visit go back to stock (if they were taken).
+    require('../services/bookingPricing.service').releaseBookingProducts(booking.id)
+      .catch(e => console.error('[booking] product stock release failed:', e.message));
 
     // Pull back any dispatch offers still sitting in gardener apps.
     require('../services/dispatch.service').revokeOpenOffers(booking.id)

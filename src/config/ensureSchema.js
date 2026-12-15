@@ -291,6 +291,40 @@ const STATEMENTS = [
   'ALTER TABLE manual_invoices ADD COLUMN void_reason VARCHAR(500) NULL',
   'ALTER TABLE manual_invoices ADD COLUMN voided_at DATETIME NULL',
   'ALTER TABLE manual_invoices ADD COLUMN voided_by INT NULL',
+  // ── One-time pricing, 16 Dec 2026 founder rulings ─────────────────────────
+  // Slab table per zone (NULL = approved default table). base_price and
+  // plant_rate_intervals stay for history; nothing prices from them.
+  'ALTER TABLE geofences ADD COLUMN plant_price_slabs JSON NULL',
+  // Coupon before GST (flag decides how old vs new records invoice), what was
+  // booked (SAC + catalogue pricing), store products, ops price revisions.
+  'ALTER TABLE bookings ADD COLUMN coupon_pre_tax TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE bookings ADD COLUMN service_type VARCHAR(50) NULL',
+  'ALTER TABLE bookings ADD COLUMN product_amount DECIMAL(10,2) NOT NULL DEFAULT 0',
+  'ALTER TABLE bookings ADD COLUMN price_revision JSON NULL',
+  'ALTER TABLE orders ADD COLUMN coupon_pre_tax TINYINT(1) NOT NULL DEFAULT 0',
+  // GST master: HSN on products / categories; SAC, GST rate, terms and
+  // standalone price on the add-on (service) catalogue.
+  'ALTER TABLE products ADD COLUMN hsn_code VARCHAR(10) NULL',
+  'ALTER TABLE product_categories ADD COLUMN hsn_code VARCHAR(10) NULL',
+  'ALTER TABLE addon_services ADD COLUMN terms TEXT NULL',
+  'ALTER TABLE addon_services ADD COLUMN service_key VARCHAR(40) NULL',
+  'ALTER TABLE addon_services ADD COLUMN standalone_price DECIMAL(10,2) NULL',
+  'ALTER TABLE addon_services ADD COLUMN max_quantity INT NULL',
+  'ALTER TABLE addon_services ADD COLUMN unit VARCHAR(20) NULL',
+  'ALTER TABLE addon_services ADD COLUMN hsn_code VARCHAR(10) NULL',
+  'ALTER TABLE addon_services ADD COLUMN gst_rate INT NULL',
+  // Pest control (ruling D4): inspection is part of every visit; treatment is
+  // the paid catalogue add-on, also bookable on its own. Tag the existing
+  // catalogue row; create one (seed.js default price) only if none exists.
+  "UPDATE addon_services SET service_key = 'pest_control' WHERE service_key IS NULL AND LOWER(name) LIKE '%pest%'",
+  `INSERT INTO addon_services (name, description, price, duration_mins, is_active, category, service_key, unit, terms, created_at, updated_at)
+   SELECT 'Pest Control Treatment', 'Eco-friendly spray treatment for common garden pests', 399, 60, 1, 'health', 'pest_control', 'Visit',
+          'A pest inspection is part of every visit. Treatment is a separate paid service. Severe infestations may need a follow-up treatment, charged separately.',
+          NOW(), NOW()
+   FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM addon_services WHERE service_key = 'pest_control')`,
+  // Vermicompost sold in the shop: unbranded organic manure, HSN 31010099 at
+  // 0% (ruling D3) — the master rate applies once the product carries the code.
+  "UPDATE products SET hsn_code = '31010099' WHERE hsn_code IS NULL AND LOWER(name) LIKE '%vermicompost%'",
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

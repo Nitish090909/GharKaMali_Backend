@@ -151,7 +151,23 @@ exports.getChecklist = async (req, res) => {
       return res.status(400).json({ success: false, message: 'service_type must be ondemand or subscription' });
     }
     const { template, items } = await getTemplate(service_type);
-    res.json({ success: true, data: { service_type: template.service_type, items } });
+    // Pest control (ruling D4): inspection on every visit; the paid treatment
+    // item is required only on a booking that paid for it (?booking_id=).
+    const pest = require('../services/pestControl.service');
+    let ctx = null;
+    if (req.query.booking_id) {
+      const booking = await findOwnBooking(req.query.booking_id, req.user.id);
+      if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
+      ctx = await pest.pestContext(booking);
+    }
+    res.json({
+      success: true,
+      data: {
+        service_type: template.service_type,
+        items: pest.checklistItems(items, ctx),
+        ...(ctx ? { pest_control: ctx } : {}),
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

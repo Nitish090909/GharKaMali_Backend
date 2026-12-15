@@ -18,12 +18,20 @@ const PDFDocument = require('pdfkit');
 const {
   Booking, Subscription, Order, OrderItem, Product, ProductCategory, User,
   ServicePlan, Geofence, BookingAddOn, AddOnService, ManualInvoice, Payment, SubscriptionRenewal,
+  BookingTimeAddon,
 } = require('../models');
 const {
-  COMPANY, BANK, TERMS, FOOTER_BADGES, SERVICE_SAC, LANDSCAPE_SAC, hsnForProduct,
+  COMPANY, BANK, TERMS, FOOTER_BADGES, SERVICE_SAC, LANDSCAPE_SAC,
   placeOfSupply, amountInWords,
 } = require('../config/invoice.config');
 const { getOrCreateInvoiceIssue } = require('./invoiceNumber.service');
+const hsnMaster = require('./hsnMaster.service');
+const { priceLines } = require('../utils/taxLines');
+const serviceTypes = require('../config/serviceTypes');
+
+// Booked service type: stored on new bookings; older app bookings carry it as
+// the "Service: …" first line of the customer notes.
+const bookingServiceType = (b) => b.service_type || serviceTypes.serviceTypeFromNotes(b.customer_notes) || null;
 
 // Thrown when an invoice is requested for an entity whose money was never
 // received. The request itself is fine — the paperwork just must not exist:
@@ -101,7 +109,9 @@ function buildLineRows(inputs, { inclusive, intra }) {
       : round2(taxable / qty);
     return {
       description: it.description,
-      hsn: it.hsn || SERVICE_SAC,
+      // '' = goods with no HSN mapped yet (logged by hsnMaster) — printed blank,
+      // never silently given the service SAC.
+      hsn: it.hsn != null ? it.hsn : SERVICE_SAC,
       qty,
       unit: it.unit || 'Nos',
       unitPrice,
@@ -124,9 +134,108 @@ function totalsFrom(rows) {
   return { taxable, cgst, sgst, igst, totalGst: round2(cgst + sgst + igst), grand };
 }
 
+// Printed rows must add up to what was charged. Per-line CGST/SGST halves can
+// drift a paisa from the charged tax; settle the difference on the last row.
+function reconcileRows(rows, intra, targetGrand) {
+  if (!rows.length || targetGrand == null) return;
+  const t = totalsFrom(rows);
+  const d = round2(Number(targetGrand) - t.grand);
+  if (!d || Math.abs(d) > 0.05) return;
+  const last = rows[rows.length - 1];
+  if (intra) last.cgst = round2(last.cgst + d); else last.igst = round2(last.igst + d);
+  last.total = round2(last.taxable + last.cgst + last.sgst + last.igst);
+}
+
 // ── BUILDERS ─────────────────────────────────────────────────────────────────
 
 async function buildBookingInvoice(id) {
+  await hsnMaster.ready();
+  const probe = await Booking.findByPk(id, { attributes: ['id', 'pricing_snapshot', 'coupon_pre_tax'] });
+  if (!probe) return null;
+  let snap = probe.pricing_snapshot;
+  if (typeof snap === 'string') { try { snap = JSON.parse(snap); } catch { snap = null; } }
+  // Bookings priced since the Dec 2026 rulings carry their own per-line tax
+  // (coupon before GST, vermicompost 0%, store products) — print exactly that.
+  // (Bookings created from an admin manual invoice keep their own pricing and
+  // are not flagged coupon_pre_tax — they stay on the legacy builder.)
+  if (probe.coupon_pre_tax && snap && snap.version === 2 && Array.isArray(snap.lines)) return buildBookingInvoiceV2(id, snap);
+  return buildLegacyBookingInvoice(id);
+}
+
+async function buildBookingInvoiceV2(id, snap) {
+  const b = await Booking.findByPk(id, {
+    include: [
+      { model: User, as: 'customer', attributes: ['name', 'phone', 'email', 'address', 'city', 'state', 'pincode'] },
+      { model: User, as: 'gardener', attributes: ['name'] },
+      { model: Geofence, as: 'geofenceRef', attributes: ['name', 'city', 'state'] },
+    ],
+  });
+  if (!b) return null;
+  if (b.payment_status !== 'paid' && b.payment_status !== 'refunded') {
+    const offline = await ManualInvoice.findOne({ where: { booking_id: b.id }, attributes: ['id'] });
+    if (!offline) throw invoiceNotReady('No invoice yet — this booking has not been paid.');
+  }
+  const c = b.customer;
+  const state = c?.state || b.geofenceRef?.state || '';
+  const intra = isIntraState(b.service_address, state, b.geofenceRef?.city);
+
+  // Lines as charged: taxable is already net of the coupon (taken off BEFORE GST).
+  const inputs = snap.lines.map((l) => ({
+    description: l.discount > 0 ? `${l.description} (incl. coupon −${RS}${Number(l.discount).toFixed(2)})` : l.description,
+    hsn: l.hsn || '', qty: l.qty || 1, unit: l.unit || 'Nos',
+    unitPrice: Number(l.unit_price) || 0,
+    taxableOverride: Number(l.taxable) || 0,
+    gstRate: Number(l.gst_rate) || 0,
+  }));
+  // Extra time bought during the visit: its amount was added GST-inclusive.
+  const timeAddons = BookingTimeAddon
+    ? await BookingTimeAddon.findAll({ where: { booking_id: b.id, status: 'accepted' } }).catch(() => [])
+    : [];
+  const svcLine = snap.lines.find((l) => l.kind === 'service') || {};
+  const timeRows = timeAddons.length ? buildLineRows(timeAddons.map((t) => ({
+    description: `Extra visit time (${t.minutes} min)`, hsn: svcLine.hsn || SERVICE_SAC,
+    qty: 1, unit: 'Nos', taxableOverride: Number(t.amount) || 0, gstRate: Number(svcLine.gst_rate) || 18,
+  })), { inclusive: true, intra }) : [];
+  const rows = [...buildLineRows(inputs, { inclusive: false, intra }), ...timeRows];
+  reconcileRows(rows, intra, Number(b.total_amount));
+  const issue = await getOrCreateInvoiceIssue('booking', b.id);
+
+  let custName = (c?.name || '').trim();
+  if (!custName || custName.toLowerCase() === 'customer') {
+    const mi = await ManualInvoice.findOne({ where: { booking_id: b.id }, attributes: ['customer_name'] });
+    if (mi?.customer_name) custName = mi.customer_name;
+  }
+  const stype = bookingServiceType(b);
+  const discount = round2(Number(b.discount_amount) || 0);
+  const products = snap.lines.filter((l) => l.kind === 'product');
+
+  return {
+    invoiceNumber: issue.number,
+    invoiceDate: dLong(b.created_at || b.createdAt),
+    referenceLabel: 'Booking ID', referenceValue: b.booking_number || `BKG-${b.id}`,
+    placeOfSupply: placeOfSupply(state),
+    paymentMode: 'Online', paymentStatus: (b.payment_status || 'PAID').toUpperCase(),
+    billTo: {
+      name: custName || 'Customer',
+      lines: [b.service_address, [c?.city, c?.state].filter(Boolean).join(', '), c?.pincode].filter(Boolean),
+      phone: c?.phone, gstin: null,
+    },
+    serviceDetails: {
+      'Service Date': dShort(b.scheduled_date),
+      'Service Type': stype && serviceTypes.SERVICE_TYPES[stype] && stype !== serviceTypes.DEFAULT_SERVICE_TYPE
+        ? serviceTypes.SERVICE_TYPES[stype].name : 'On-Demand Visit',
+      'No. of Plants': b.plant_count ? `${b.plant_count} Plants` : '—',
+      ...(products.length ? { 'Store Items': String(products.reduce((s, p) => s + (p.qty || 1), 0)) } : {}),
+      ...(b.coupon_code ? { 'Coupon': b.coupon_code } : {}),
+      ...(discount > 0 ? { 'Coupon Discount (before GST)': `${RS} ${discount.toFixed(2)}` } : {}),
+      'Technician': b.gardener?.name || 'To be assigned',
+    },
+    rows, totals: totalsFrom(rows), intra,
+    discount: 0,
+  };
+}
+
+async function buildLegacyBookingInvoice(id) {
   const b = await Booking.findByPk(id, {
     include: [
       { model: User, as: 'customer', attributes: ['name', 'phone', 'email', 'address', 'city', 'state', 'pincode'] },
@@ -178,15 +287,22 @@ async function buildBookingInvoice(id) {
   const gstAddedOnTop = paid > 0 &&
     Math.abs(expectedOnTop - paid) <= Math.abs((base + extrasSum) - paid);
 
+  // SAC from what was booked: landscape design / setups = 998328 (older app
+  // bookings carry the service in their notes), else gardening 998597.
+  const stype = plan ? null : bookingServiceType(b);
+  const sac = (stype ? hsnMaster.sacForServiceType(stype).code : null) || SERVICE_SAC;
+  const stypeName = stype && stype !== serviceTypes.DEFAULT_SERVICE_TYPE && serviceTypes.SERVICE_TYPES[stype]
+    ? serviceTypes.SERVICE_TYPES[stype].name : null;
   const inputs = [{
-    description: `Gardening & Plant Maintenance Service${plan ? ` (${plan.name}${plan.max_plants ? ` - Up to ${plan.max_plants} Plants` : ''})` : (b.plant_count ? ` (${b.plant_count} Plants)` : '')}`,
-    hsn: SERVICE_SAC, qty: 1, unit: plan ? 'Plan' : 'Visit',
+    description: `${stypeName || 'Gardening & Plant Maintenance Service'}${plan ? ` (${plan.name}${plan.max_plants ? ` - Up to ${plan.max_plants} Plants` : ''})` : (b.plant_count ? ` (${b.plant_count} Plants)` : '')}`,
+    hsn: sac, qty: 1, unit: plan ? 'Plan' : 'Visit',
     unitPrice: base, gstRate: 18,
   }];
   if (vermiAmt > 0) {
     inputs.push({
-      // Goods line, not a service: organic fertilizer HSN 3101, 5% GST.
-      description: `Vermicompost${b.vermicompost_kg ? ` (${b.vermicompost_kg} kg)` : ''}`, hsn: '3101',
+      // Goods line, not a service: HSN 31010099 (GST master). Bookings priced
+      // before the 0% ruling were charged 5% — their invoice keeps 5%.
+      description: `Vermicompost${b.vermicompost_kg ? ` (${b.vermicompost_kg} kg)` : ''}`, hsn: hsnMaster.vermicompost().code,
       qty: 1, unit: 'Pack', unitPrice: vermiAmt, gstRate: 5,
     });
   }
@@ -443,12 +559,13 @@ async function buildRenewalInvoice(id) {
 }
 
 async function buildOrderInvoice(id) {
+  await hsnMaster.ready();
   const o = await Order.findByPk(id, {
     include: [
       { model: User, as: 'customer', attributes: ['name', 'phone', 'email'] },
       {
         model: OrderItem, as: 'items',
-        include: [{ model: Product, as: 'product', attributes: ['name', 'gst_rate', 'category_id'], include: [{ model: ProductCategory, as: 'category', attributes: ['name', 'gst_rate'] }] }],
+        include: [{ model: Product, as: 'product', attributes: ['id', 'name', 'gst_rate', 'category_id', 'hsn_code'], include: [{ model: ProductCategory, as: 'category', attributes: ['name', 'gst_rate', 'hsn_code'] }] }],
       },
     ],
   });
@@ -466,10 +583,61 @@ async function buildOrderInvoice(id) {
   const c = o.customer;
   const intra = isIntraState(o.shipping_state, o.shipping_city, o.shipping_address);
 
+  // Orders placed since the Dec 2026 ruling took the coupon off BEFORE GST:
+  // re-split the stored discount over the items exactly as checkout did and
+  // print each item's discounted taxable value. No post-tax discount line.
+  if (o.coupon_pre_tax) {
+    const items = (o.items || []);
+    const priced = priceLines(items.map((it) => ({
+      gross: round2(Number(it.price) * (Number(it.quantity) || 1)),
+      gst_rate: it.gst_rate != null ? Number(it.gst_rate) : 0,
+    })), Number(o.discount_amount) || 0);
+    const preInputs = items.map((it, i) => {
+      const code = hsnMaster.productHsn({ ...(it.product ? it.product.get({ plain: true }) : {}), name: it.product?.name || 'Product' });
+      const p = priced[i];
+      return {
+        description: p.discount > 0 ? `${it.product?.name || 'Product'} (incl. coupon −${RS}${p.discount.toFixed(2)})` : (it.product?.name || 'Product'),
+        hsn: code.hsn, unit: code.unit, qty: it.quantity, unitPrice: Number(it.price),
+        taxableOverride: p.taxable, gstRate: p.gst_rate,
+      };
+    });
+    const preRows = buildLineRows(preInputs, { inclusive: false, intra });
+    const serviceExtra = round2(Number(o.total_amount) - priced.reduce((s, p) => s + p.total, 0));
+    if (!(serviceExtra > 0.05)) reconcileRows(preRows, intra, Number(o.total_amount));
+    const issue = await getOrCreateInvoiceIssue('order', o.id);
+    const discount = round2(Number(o.discount_amount) || 0);
+    return {
+      invoiceNumber: issue.number,
+      invoiceDate: dLong(o.created_at || o.createdAt),
+      referenceLabel: 'Order ID', referenceValue: o.order_number || `ORD-${o.id}`,
+      placeOfSupply: placeOfSupply(o.shipping_state),
+      paymentMode: 'Online', paymentStatus: (o.payment_status || 'PAID').toUpperCase(),
+      billTo: {
+        name: (o.billing_gstin && o.billing_business_name) ? o.billing_business_name : (c?.name || o.billing_business_name || 'Customer'),
+        lines: [
+          o.shipping_address,
+          [o.shipping_city, o.shipping_state].filter(Boolean).join(', '),
+          o.shipping_pincode,
+          ...(o.billing_gstin && o.billing_business_name && c?.name ? [`Contact: ${c.name}`] : []),
+        ].filter(Boolean),
+        phone: c?.phone, gstin: o.billing_gstin || null,
+      },
+      serviceDetails: {
+        'Order Date': dShort(o.created_at || o.createdAt),
+        'Order Status': o.status || '—',
+        'Items': String(items.length),
+        ...(o.coupon_code ? { 'Coupon': o.coupon_code } : {}),
+        ...(discount > 0 ? { 'Coupon Discount (before GST)': `${RS} ${discount.toFixed(2)}` } : {}),
+        'Shipping': 'FREE',
+      },
+      rows: preRows, totals: totalsFrom(preRows), intra,
+      discount: 0,
+    };
+  }
+
   const inputs = (o.items || []).map((it) => {
     const pName = it.product?.name || 'Product';
-    const cName = it.product?.category?.name || '';
-    const { hsn, unit } = hsnForProduct(pName, cName);
+    const { hsn, unit } = hsnMaster.productHsn({ ...(it.product ? it.product.get({ plain: true }) : {}), name: pName });
     return {
       description: pName, hsn, unit,
       qty: it.quantity, unitPrice: Number(it.price),
@@ -566,13 +734,13 @@ async function buildManualInvoice(id) {
   const perLineExact = !isProducts && lines.length > 0 &&
     Math.abs(perLineTotal - (Number(m.total_amount) || 0)) <= 1;
   const inputs = lines.map((l) => (isProducts ? {
-    description: l.name, hsn: l.hsn || hsnForProduct(l.name || '').hsn,
+    description: l.name, hsn: l.hsn || hsnMaster.productHsn({ name: l.name || '' }).hsn,
     qty: l.qty || 1, unit: l.unit || 'Nos',
     unitPrice: Number(l.amount) || 0, gstRate: l.gst_rate != null ? Number(l.gst_rate) : 0,
   } : {
     // SAC by invoice type per the GST master: Green Makeover = landscape
     // design consultancy (998328); on-demand visits + plans = gardening (998597).
-    description: l.name, hsn: l.hsn || (isMakeover ? LANDSCAPE_SAC : SERVICE_SAC),
+    description: l.name, hsn: l.hsn || (isMakeover ? hsnMaster.forKey('invoice:makeover', { code: LANDSCAPE_SAC }).code : hsnMaster.serviceDefault().code),
     qty: l.qty || 1,
     unit: isMakeover ? 'Service' : (l.unit || (m.invoice_type === 'plan' ? 'Plan' : 'Visit')),
     taxableOverride: perLineExact
@@ -1020,6 +1188,7 @@ async function buildUpiQr(amount) {
 async function streamInvoice(type, id, res) {
   const builder = BUILDERS[type];
   if (!builder) { res.status(400).json({ success: false, message: 'Unknown invoice type' }); return; }
+  await hsnMaster.ready();
 
   const inv = await builder(id);
   if (!inv) { res.status(404).json({ success: false, message: `${type} not found` }); return; }

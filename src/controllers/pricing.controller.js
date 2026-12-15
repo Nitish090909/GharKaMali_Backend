@@ -48,68 +48,172 @@ function surchargeStatus(s) {
 
 // ── PUBLIC ───────────────────────────────────────────────────────────────────
 
-// GET /pricing/one-time?geofence_id=  → the zone's pricing config + surcharges
+const bookingPricing = () => require('../services/bookingPricing.service');
+
+// Zone from ?geofence_id= | ?pincode=&locality= | ?lat=&lng= (same rules as checkout).
+async function zoneFromRequest(src) {
+  const where = await bookingPricing().resolveZone({
+    geofence_id: src.geofence_id, zone_id: src.zone_id, pincode: src.pincode, locality: src.locality,
+    lat: src.lat ?? src.latitude, lng: src.lng ?? src.longitude,
+  });
+  return where;
+}
+
+// Catalogue services bookable on their own (service_type with catalogue pricing).
+async function standaloneServices() {
+  const { AddOnService } = require('../models');
+  const types = require('../config/serviceTypes');
+  const out = [];
+  for (const [slug, def] of Object.entries(types.SERVICE_TYPES)) {
+    if (def.pricing !== 'catalogue') continue;
+    const row = await AddOnService.findOne({ where: { service_key: def.service_key, is_active: true }, order: [['id', 'ASC']] });
+    if (!row) continue;
+    out.push({
+      service_type: slug, name: def.name, addon_id: row.id,
+      price: Number(row.standalone_price) > 0 ? Number(row.standalone_price) : Number(row.price),
+      addon_price: Number(row.price), description: row.description || null, terms: row.terms || null,
+    });
+  }
+  return out;
+}
+
+// GET /pricing/one-time?geofence_id= (or pincode / lat,lng) → the zone's
+// price table, vermicompost packs, add-on rules and surcharges.
 exports.getOneTimePricing = handle(async (req, res) => {
-  const zone = await loadZone(req.query.geofence_id || req.query.zone_id);
-  if (!zone) return fail(res, 404, NOT_SERVICEABLE, { code: 'ZONE_NOT_SERVICEABLE' });
+  const where = await zoneFromRequest(req.query);
+  const zone = where.zone;
+  if (!zone) return fail(res, 404, NOT_SERVICEABLE, { code: where.ambiguous ? 'ZONE_AMBIGUOUS' : 'ZONE_NOT_SERVICEABLE', candidates: where.candidates });
+  await require('../services/hsnMaster.service').ready();
   const pricing = P.zonePricing(zone);
   const surcharges = publicSurcharges(await P.getActiveSurcharges(), zone.id);
+  const vtax = P.vermicompostTax();
   res.json({
     success: true,
     data: {
-      zone: { id: zone.id, name: zone.name, city: zone.city },
+      zone: { id: zone.id, name: zone.name, city: zone.city, source: where.source },
+      pricing_model: 'slab',
+      slabs: pricing.slabs,                 // exact price per plant-count range
+      min_plants: pricing.min_plants,       // 1
+      default_plants: pricing.base_plants,  // 10
+      max_plants: pricing.max_plants,       // above this → custom quote
+      // Older builds compute base_price + Σ intervals; these reproduce the slab prices exactly.
       base_price: pricing.base_price,
       base_plants: pricing.base_plants,
-      min_plants: pricing.min_plants,
-      default_plants: pricing.min_plants,
-      max_plants: pricing.max_plants,
-      intervals: pricing.intervals,
+      intervals: P.legacyIntervals(pricing),
       vermicompost: pricing.vermicompost,
+      vermicompost_gst_rate: vtax.gst_rate / 100,   // 0 — unbranded vermicompost is exempt
+      vermicompost_hsn: vtax.hsn,
       surcharges,
       gst_rate: P.GST_RATE,
-      vermicompost_gst_rate: P.VERMICOMPOST_GST_RATE, // fertilizer (HSN 3101) — 5%
+      coupon_pre_tax: true,                 // coupons come off before GST
+      standalone_services: await standaloneServices(),
     },
   });
 });
 
-// POST /pricing/one-time/quote { geofence_id, plant_count, vermicompost_kg, scheduled_date, addons }
+// POST /pricing/one-time/quote
+// { geofence_id | pincode(+locality) | lat,lng, plant_count, vermicompost_kg,
+//   scheduled_date, addons:[{addon_id,quantity}], products:[{product_id,quantity}],
+//   service_type?, coupon_code? }
 exports.quoteOneTime = handle(async (req, res) => {
-  const { geofence_id, zone_id, plant_count, vermicompost_kg, scheduled_date, addons } = req.body || {};
-  const zone = await loadZone(geofence_id || zone_id);
-  if (!zone) return fail(res, 404, NOT_SERVICEABLE, { code: 'ZONE_NOT_SERVICEABLE' });
-  let addonTotal = 0;
-  if (Array.isArray(addons) && addons.length) {
-    const { AddOnService } = require('../models');
-    const ids = addons.map((a) => Number(a.addon_id)).filter(Boolean);
-    const rows = await AddOnService.findAll({ where: { id: ids, is_active: true } });
-    for (const r of rows) {
-      const qty = Number(addons.find((a) => Number(a.addon_id) === r.id)?.quantity) || 1;
-      addonTotal += (Number(r.price) || 0) * qty;
+  const b = req.body || {};
+  try {
+    const priced = await bookingPricing().priceBooking({
+      geofence_id: b.geofence_id, zone_id: b.zone_id, pincode: b.pincode, locality: b.locality,
+      lat: b.lat ?? b.service_latitude, lng: b.lng ?? b.service_longitude,
+      plant_count: b.plant_count, vermicompost_kg: b.vermicompost_kg,
+      addons: b.addons, products: b.products, service_type: b.service_type, customer_notes: b.customer_notes,
+      date: isYmd(b.scheduled_date) ? b.scheduled_date : P.todayIST(),
+      coupon_code: b.coupon_code, requireCoupon: false,
+    });
+    res.json({ success: true, data: bookingPricing().publicQuote(priced) });
+  } catch (e) {
+    if (e.body && e.body.code === 'CUSTOM_QUOTE') {
+      return res.json({ success: true, data: { custom_quote: true, max_plants: e.body.max_plants, plants: e.body.plants, message: e.message } });
     }
+    if (e.httpStatus) return fail(res, e.httpStatus, e.message, e.body || {});
+    throw e;
   }
-  const quote = P.buildQuote({
-    pricing: P.zonePricing(zone),
-    plantCount: plant_count,
-    vermicompostKg: vermicompost_kg,
-    surcharges: await P.getActiveSurcharges(),
-    date: isYmd(scheduled_date) ? scheduled_date : P.todayIST(),
-    addonTotal,
-  });
-  if (!quote.ok) {
-    return res.json({ success: true, data: { custom_quote: true, max_plants: quote.max_plants, plants: quote.plants } });
-  }
-  res.json({ success: true, data: quote });
 });
 
-// GET /pricing/plant-slabs — legacy view for app builds released before the
-// progressive pricing (they add zone.base_price + slab.extra). One slab per
-// plant count reproduces the new price exactly for those builds.
+// GET /pricing/plant-slabs — legacy view for app builds that add
+// zone.base_price + slab.extra. One row per price range.
 exports.legacyPlantSlabs = handle(async (req, res) => {
   const zone = await loadZone(req.query.geofence_id || req.query.zone_id);
   const pricing = P.zonePricing(zone || {});
   res.json({
     success: true,
-    data: { base_covers: P.BASE_PLANTS, max_auto_plants: pricing.max_plants, slabs: P.legacySlabs(pricing) },
+    data: { base_covers: pricing.base_plants, base_price: pricing.base_price, max_auto_plants: pricing.max_plants, slabs: P.legacySlabs(pricing) },
+  });
+});
+
+// POST /pricing/one-time/custom-quote — "Request custom quote" (> 200 plants)
+// from the app or website. Recorded as a sales lead (admin → Leads) and as a
+// contact message. Logged-in customers need not repeat name/phone.
+exports.requestCustomQuote = handle(async (req, res) => {
+  const { Lead, ContactMessage, User } = require('../models');
+  const b = req.body || {};
+  let name = String(b.name || '').trim();
+  let phone = String(b.phone || '').replace(/[\s-]/g, '').replace(/^(\+?91|0)/, '');
+  if (req.user) {
+    const u = await User.findByPk(req.user.id, { attributes: ['name', 'phone', 'email'] });
+    if (!name) name = u?.name || '';
+    if (!phone) phone = u?.phone || '';
+  }
+  if (!name || name.length > 100) return fail(res, 400, 'Please tell us your name');
+  if (!/^[6-9]\d{9}$/.test(phone)) return fail(res, 400, 'Enter a valid 10-digit mobile number so we can call you back');
+  const plants = parseInt(b.plant_count, 10);
+  if (!Number.isInteger(plants) || plants < 1 || plants > 100000) return fail(res, 400, 'plant_count must be a whole number');
+  const where = await zoneFromRequest(b).catch(() => ({ zone: null }));
+  const zone = where.zone;
+  const city = String(b.city || zone?.city || '').trim().slice(0, 120) || null;
+  const source = ['app', 'website'].includes(b.source) ? b.source : (req.headers['x-client'] || 'app');
+  const notes = String(b.notes || b.message || '').trim().slice(0, 1000);
+  const service = `One-time plant care — custom quote (${plants} plants)`;
+  const crypto = require('crypto');
+  const lead = await Lead.create({
+    sheet_key: `app:${crypto.randomBytes(9).toString('hex')}`,
+    name: name.slice(0, 200), phone, email: b.email ? String(b.email).slice(0, 200) : null,
+    city, service, source: `${String(source).slice(0, 40)} custom quote`,
+    sheet_date: new Date(),
+    raw: JSON.stringify({
+      plant_count: plants, address: b.address || null, pincode: b.pincode || null,
+      zone_id: zone?.id || null, zone_name: zone?.name || null, notes: notes || null,
+      customer_id: req.user?.id || null, requested_via: source,
+    }),
+    status: 'new',
+  });
+  await ContactMessage.create({
+    name: name.slice(0, 100), phone, email: b.email || null, geofence_id: zone?.id || null,
+    message: `${service}.${b.address ? ` Address: ${String(b.address).slice(0, 300)}.` : ''}${notes ? ` ${notes}` : ''}`,
+  }).catch(() => {});
+  require('../services/notification.service').notifyAdmins({
+    title: 'Custom quote requested',
+    body: `${name} (${phone}) wants a quote for ${plants} plants${zone ? ` in ${zone.name}` : ''}.`,
+    type: 'info', data: { lead_id: lead.id },
+  }).catch(() => {});
+  res.status(201).json({ success: true, message: 'Thanks! Our team will call you with a quote shortly.', data: { lead_id: lead.id } });
+});
+
+// GET /serviceability/pincode/:pincode?locality=
+exports.checkPincode = handle(async (req, res) => {
+  const pin = bookingPricing().normPincode(req.params.pincode || req.query.pincode);
+  if (!pin) return fail(res, 400, 'Enter a valid 6-digit pincode');
+  const r = await bookingPricing().zoneForPincode(pin, req.query.locality);
+  const zone = r.zone;
+  res.json({
+    success: true,
+    data: {
+      pincode: pin,
+      serviceable: !!zone,
+      mapped: !!r.mapped,
+      ambiguous: !!r.ambiguous,
+      zone: zone ? { id: zone.id, name: zone.name, city: zone.city } : null,
+      candidates: r.candidates || [],
+      message: zone ? null : (r.ambiguous
+        ? 'This pincode is served by more than one area — pick your locality.'
+        : NOT_SERVICEABLE),
+    },
   });
 });
 
@@ -119,9 +223,10 @@ const zoneView = (z) => {
   const p = P.zonePricing(z);
   return {
     id: z.id, name: z.name, city: z.city, state: z.state, is_active: z.is_active,
-    base_price: p.base_price, base_plants: p.base_plants, max_plants: p.max_plants,
-    intervals: p.intervals, vermicompost: p.vermicompost,
-    uses_default_rates: p.uses_default_rates, uses_default_vermicompost: p.uses_default_vermicompost,
+    slabs: p.slabs, min_plants: p.min_plants, max_plants: p.max_plants,
+    vermicompost: p.vermicompost,
+    uses_default_slabs: p.uses_default_slabs, uses_default_vermicompost: p.uses_default_vermicompost,
+    base_price: p.base_price, // derived (price at 10 plants) — not editable here
   };
 };
 
@@ -131,40 +236,56 @@ exports.listZonePricing = handle(async (req, res) => {
   const zones = await Geofence.findAll({ order: [['city', 'ASC'], ['name', 'ASC']] });
   res.json({
     success: true,
-    data: { zones: zones.map(zoneView), defaults: { intervals: P.DEFAULT_INTERVALS, vermicompost: P.DEFAULT_VERMICOMPOST } },
+    data: { zones: zones.map(zoneView), defaults: { slabs: P.DEFAULT_SLABS, vermicompost: P.DEFAULT_VERMICOMPOST } },
   });
 });
 
-// PUT /admin/pricing/one-time/zones/:id { intervals, vermicompost, copied_from_zone_id? }
-// Only the per-plant rates and vermicompost prices. The zone's base price
-// (first 10 plants) stays where it already lives — the zone's own settings.
+// PUT /admin/pricing/one-time/zones/:id
+//   { slabs?, vermicompost?, copied_from_zone_id?, reset_to_default? }
+// copied_from_zone_id with no slabs/vermicompost copies the source zone's
+// WHOLE table (slab prices + vermicompost). reset_to_default: back to the
+// approved default slab table. Applies to new quotes and bookings only.
 exports.updateZonePricing = handle(async (req, res) => {
   const { sequelize } = require('../models');
   const zone = await loadZone(req.params.id, { activeOnly: false });
   if (!zone) return fail(res, 404, 'Zone not found');
-  const { intervals, vermicompost, copied_from_zone_id } = req.body || {};
+  const { slabs, vermicompost, copied_from_zone_id, reset_to_default } = req.body || {};
+  const before = zoneView(zone);
 
-  const iv = P.normalizeIntervals(intervals);
-  const vc = P.normalizeVermicompost(vermicompost);
-  const err = P.validateIntervals(iv) || P.validateVermicompost(vc);
+  let src = null;
+  if (copied_from_zone_id) {
+    src = await loadZone(copied_from_zone_id, { activeOnly: false });
+    if (!src) return fail(res, 404, 'The zone to copy from was not found');
+    if (src.id === zone.id) return fail(res, 400, 'Pick a different zone to copy from');
+  }
+  const srcView = src ? P.zonePricing(src) : null;
+
+  let newSlabs;            // undefined = keep, null = default table
+  if (reset_to_default) newSlabs = null;
+  else if (slabs !== undefined) newSlabs = P.normalizeSlabs(slabs);
+  else if (srcView) newSlabs = srcView.uses_default_slabs ? null : srcView.slabs;
+
+  let newVc;
+  if (vermicompost !== undefined) newVc = P.normalizeVermicompost(vermicompost);
+  else if (srcView) newVc = srcView.vermicompost;
+
+  if (newSlabs === undefined && newVc === undefined) return fail(res, 400, 'Send slabs and/or vermicompost (or copied_from_zone_id)');
+  const err = (newSlabs ? P.validateSlabs(newSlabs) : null) || (newVc ? P.validateVermicompost(newVc) : null);
   if (err) return fail(res, 400, err);
 
-  const before = zoneView(zone);
-  let note = null;
-  if (copied_from_zone_id) {
-    const src = await loadZone(copied_from_zone_id, { activeOnly: false });
-    if (src) note = `Rates copied from ${src.name} (#${src.id}); base price kept`;
-  }
+  const patch = {};
+  if (newSlabs !== undefined) patch.plant_price_slabs = newSlabs;
+  if (newVc !== undefined) patch.vermicompost_prices = newVc;
+  const note = src
+    ? `Whole price table copied from ${src.name} (#${src.id})`
+    : (reset_to_default ? 'Reset to the default slab table' : null);
   await sequelize.transaction(async (t) => {
-    await zone.update({
-      plant_rate_intervals: iv,
-      vermicompost_prices: vc,
-    }, { transaction: t });
+    await zone.update(patch, { transaction: t });
     await P.logPricingAudit({
       entity_type: 'zone_pricing', entity_id: zone.id, zone_id: zone.id,
-      action: copied_from_zone_id ? 'copy' : 'update',
-      before: { intervals: before.intervals, vermicompost: before.vermicompost },
-      after: { intervals: iv, vermicompost: vc },
+      action: src ? 'copy' : 'update',
+      before: { slabs: before.slabs, vermicompost: before.vermicompost, uses_default_slabs: before.uses_default_slabs },
+      after: { slabs: P.zonePricing(zone).slabs, vermicompost: P.zonePricing(zone).vermicompost, uses_default_slabs: newSlabs === null },
       actor_id: req.user?.id, note,
     }, { transaction: t });
   });
@@ -299,4 +420,292 @@ exports.deleteSurcharge = handle(async (req, res) => {
   P.invalidateSurchargeCache();
   await P.logPricingAudit({ entity_type: 'surcharge', entity_id: before.id, action: 'delete', before, actor_id: req.user?.id });
   res.json({ success: true, message: 'Surcharge removed. Existing bookings keep the surcharge they were charged.' });
+});
+
+// ── ADMIN: pincode / locality → zone map (Pricing Spec §10) ─────────────────
+
+const pinView = (r) => {
+  const o = r.get ? r.get({ plain: true }) : r;
+  return { ...o, zone: o.zone ? { id: o.zone.id, name: o.zone.name, city: o.zone.city } : undefined };
+};
+
+// GET /admin/zone-pincodes?geofence_id=&pincode=
+exports.listZonePincodes = handle(async (req, res) => {
+  const { ZonePincode, Geofence } = require('../models');
+  const where = {};
+  if (req.query.geofence_id) where.geofence_id = parseInt(req.query.geofence_id, 10);
+  if (req.query.pincode) where.pincode = String(req.query.pincode).trim();
+  const rows = await ZonePincode.findAll({
+    where, order: [['pincode', 'ASC'], ['locality', 'ASC']], limit: 5000,
+    include: [{ model: Geofence, as: 'zone', attributes: ['id', 'name', 'city'] }],
+  });
+  res.json({ success: true, data: rows.map(pinView) });
+});
+
+// POST /admin/zone-pincodes
+//   { geofence_id, pincode, locality? }  or  { geofence_id, pincodes: ['201301', …] }
+exports.createZonePincodes = handle(async (req, res) => {
+  const { ZonePincode } = require('../models');
+  const b = req.body || {};
+  const zone = await loadZone(b.geofence_id, { activeOnly: false });
+  if (!zone) return fail(res, 404, 'Zone not found');
+  const list = Array.isArray(b.pincodes) ? b.pincodes : [b.pincode];
+  const locality = b.locality ? String(b.locality).trim().slice(0, 120) : null;
+  const pins = [...new Set(list.map((p) => bookingPricing().normPincode(p)))];
+  if (!pins.length || pins.includes(null)) return fail(res, 400, 'Every pincode must be a valid 6-digit Indian pincode');
+  const created = [];
+  const skipped = [];
+  for (const pincode of pins) {
+    const dup = await ZonePincode.findOne({ where: { pincode, geofence_id: zone.id, locality } });
+    if (dup) { skipped.push(pincode); continue; }
+    created.push(await ZonePincode.create({ pincode, locality, geofence_id: zone.id, is_active: true, created_by: req.user?.id }));
+  }
+  if (created.length) {
+    await P.logPricingAudit({
+      entity_type: 'zone_pincode', entity_id: zone.id, zone_id: zone.id, action: 'create',
+      after: { pincodes: created.map((c) => c.pincode), locality }, actor_id: req.user?.id,
+      note: `${created.length} pincode(s) mapped to ${zone.name}`,
+    });
+  }
+  res.status(201).json({ success: true, message: `${created.length} pincode(s) mapped to ${zone.name}${skipped.length ? `, ${skipped.length} already mapped` : ''}`, data: { created: created.map(pinView), skipped } });
+});
+
+// PUT /admin/zone-pincodes/:id { geofence_id?, locality?, is_active? }
+exports.updateZonePincode = handle(async (req, res) => {
+  const { ZonePincode } = require('../models');
+  const row = await ZonePincode.findByPk(req.params.id);
+  if (!row) return fail(res, 404, 'Mapping not found');
+  const before = pinView(row);
+  const b = req.body || {};
+  const patch = {};
+  if (b.geofence_id !== undefined) {
+    const zone = await loadZone(b.geofence_id, { activeOnly: false });
+    if (!zone) return fail(res, 404, 'Zone not found');
+    patch.geofence_id = zone.id;
+  }
+  if (b.locality !== undefined) patch.locality = b.locality ? String(b.locality).trim().slice(0, 120) : null;
+  if (b.is_active !== undefined) patch.is_active = !!b.is_active;
+  await row.update(patch);
+  await P.logPricingAudit({ entity_type: 'zone_pincode', entity_id: row.id, zone_id: row.geofence_id, action: 'update', before, after: pinView(row), actor_id: req.user?.id });
+  res.json({ success: true, data: pinView(row) });
+});
+
+// DELETE /admin/zone-pincodes/:id
+exports.deleteZonePincode = handle(async (req, res) => {
+  const { ZonePincode } = require('../models');
+  const row = await ZonePincode.findByPk(req.params.id);
+  if (!row) return fail(res, 404, 'Mapping not found');
+  const before = pinView(row);
+  await row.destroy();
+  await P.logPricingAudit({ entity_type: 'zone_pincode', entity_id: before.id, zone_id: before.geofence_id, action: 'delete', before, actor_id: req.user?.id });
+  res.json({ success: true, message: 'Pincode mapping removed' });
+});
+
+// ── ADMIN: GST / HSN / SAC master ────────────────────────────────────────────
+
+const HSN_RATES = [0, 5, 12, 18, 28, 40];
+function readHsnBody(b, existing = {}) {
+  const pick = (k) => (b[k] !== undefined ? b[k] : existing[k]);
+  const code = String(pick('code') || '').trim();
+  const description = String(pick('description') || '').trim();
+  const kind = pick('kind') || 'goods';
+  const rateRaw = pick('gst_rate');
+  const gst_rate = rateRaw === null || rateRaw === undefined || rateRaw === '' ? null : Number(rateRaw);
+  if (!/^\d{4,8}$/.test(code)) return { error: 'Code must be a 4–8 digit HSN/SAC number' };
+  if (!description || description.length > 200) return { error: 'Description is required (max 200 characters)' };
+  if (!['goods', 'service'].includes(kind)) return { error: "kind must be 'goods' or 'service'" };
+  if (gst_rate !== null && !HSN_RATES.includes(gst_rate)) return { error: `gst_rate must be one of ${HSN_RATES.join(', ')} (or empty for no fixed rate)` };
+  const list = (k) => {
+    const v = pick(k);
+    if (v === null || v === undefined) return null;
+    return (Array.isArray(v) ? v : String(v).split(',')).map((x) => String(x).trim()).filter(Boolean).join(',') || null;
+  };
+  return {
+    data: {
+      code, description, kind, gst_rate,
+      unit: pick('unit') ? String(pick('unit')).slice(0, 20) : null,
+      keywords: list('keywords'), applies_to: list('applies_to'),
+      sort_order: Number.isFinite(Number(pick('sort_order'))) ? Number(pick('sort_order')) : 100,
+      is_active: pick('is_active') === undefined ? true : !!pick('is_active'),
+    },
+  };
+}
+
+// GET /admin/hsn-master
+exports.listHsnMaster = handle(async (req, res) => {
+  const hsn = require('../services/hsnMaster.service');
+  await hsn.ready({ force: true });
+  const { HsnMaster } = require('../models');
+  const rows = await HsnMaster.findAll({ order: [['sort_order', 'ASC'], ['id', 'ASC']] });
+  res.json({
+    success: true,
+    data: rows,
+    meta: {
+      applies_to_keys: ['service:default', 'service:<service_type slug>', 'goods:vermicompost', 'line:surcharge', 'line:addon', 'invoice:makeover'],
+      service_types: Object.keys(require('../config/serviceTypes').SERVICE_TYPES),
+    },
+  });
+});
+
+// POST /admin/hsn-master
+exports.createHsn = handle(async (req, res) => {
+  const { HsnMaster } = require('../models');
+  const { error, data } = readHsnBody(req.body || {});
+  if (error) return fail(res, 400, error);
+  if (await HsnMaster.findOne({ where: { code: data.code } })) return fail(res, 409, `HSN/SAC ${data.code} already exists — edit it instead`);
+  const row = await HsnMaster.create({ ...data, updated_by: req.user?.id });
+  await require('../services/hsnMaster.service').ready({ force: true });
+  await P.logPricingAudit({ entity_type: 'hsn_master', entity_id: row.id, action: 'create', after: row.get({ plain: true }), actor_id: req.user?.id });
+  res.status(201).json({ success: true, data: row });
+});
+
+// PUT /admin/hsn-master/:id
+exports.updateHsn = handle(async (req, res) => {
+  const { HsnMaster } = require('../models');
+  const row = await HsnMaster.findByPk(req.params.id);
+  if (!row) return fail(res, 404, 'HSN/SAC row not found');
+  const before = row.get({ plain: true });
+  const { error, data } = readHsnBody(req.body || {}, before);
+  if (error) return fail(res, 400, error);
+  if (data.code !== before.code && await HsnMaster.findOne({ where: { code: data.code } })) return fail(res, 409, `HSN/SAC ${data.code} already exists`);
+  await row.update({ ...data, updated_by: req.user?.id });
+  await require('../services/hsnMaster.service').ready({ force: true });
+  await P.logPricingAudit({ entity_type: 'hsn_master', entity_id: row.id, action: 'update', before, after: row.get({ plain: true }), actor_id: req.user?.id });
+  res.json({ success: true, message: 'Saved. New invoices use it; already-charged GST rates on bookings/orders do not change.', data: row });
+});
+
+// DELETE /admin/hsn-master/:id → deactivate (codes stay on record)
+exports.deactivateHsn = handle(async (req, res) => {
+  const { HsnMaster } = require('../models');
+  const row = await HsnMaster.findByPk(req.params.id);
+  if (!row) return fail(res, 404, 'HSN/SAC row not found');
+  await row.update({ is_active: false, updated_by: req.user?.id });
+  await require('../services/hsnMaster.service').ready({ force: true });
+  await P.logPricingAudit({ entity_type: 'hsn_master', entity_id: row.id, action: 'disable', before: { is_active: true }, after: { is_active: false }, actor_id: req.user?.id });
+  res.json({ success: true, message: `${row.code} deactivated` });
+});
+
+// GET /admin/hsn-master/unmapped-products — active products with no HSN of
+// their own or from their category (invoice falls back to a name guess / none).
+exports.unmappedProducts = handle(async (req, res) => {
+  const { Product, ProductCategory } = require('../models');
+  const hsn = require('../services/hsnMaster.service');
+  await hsn.ready();
+  const rows = await Product.findAll({
+    where: { is_active: true },
+    attributes: ['id', 'name', 'hsn_code', 'gst_rate', 'category_id'],
+    include: [{ model: ProductCategory, as: 'category', attributes: ['id', 'name', 'hsn_code', 'gst_rate'] }],
+    order: [['name', 'ASC']],
+  });
+  const data = rows
+    .map((p) => ({ p, r: hsn.productHsn(p) }))
+    .filter(({ r }) => r.source === 'keyword' || r.source === 'none')
+    .map(({ p, r }) => ({
+      id: p.id, name: p.name, category: p.category?.name || null,
+      guessed_hsn: r.hsn || null, source: r.source, effective_gst_rate: hsn.productGst(p),
+    }));
+  res.json({ success: true, data, total: data.length });
+});
+
+// ── Booking-specific surcharges (Pricing Spec §11) ───────────────────────────
+
+async function loadBooking(id) {
+  const { Booking } = require('../models');
+  const bid = parseInt(id, 10);
+  return Number.isInteger(bid) && bid > 0 ? Booking.findByPk(bid) : null;
+}
+
+function surchargeState(b) {
+  const bp = bookingPricing();
+  const snap = bp.snapshotOf(b);
+  const rev = bp.revisionOf(b);
+  const { snapshot, ...revision } = rev || {};
+  const pendingLines = rev && rev.status === 'pending' && snapshot ? snapshot.lines : null;
+  return {
+    booking_id: b.id,
+    booking_number: b.booking_number,
+    payment_status: b.payment_status,
+    editable: !bp.editableReason(b),
+    not_editable_reason: bp.editableReason(b),
+    total: Number(b.total_amount),
+    surcharges: P.parseJson(b.surcharge_details) || [],
+    lines: snap?.lines || null,
+    price_revision: rev ? { ...revision, lines: pendingLines } : null,
+  };
+}
+
+// GET /admin/bookings/:id/surcharges
+exports.getBookingSurcharges = handle(async (req, res) => {
+  const b = await loadBooking(req.params.id);
+  if (!b) return fail(res, 404, 'Booking not found');
+  res.json({ success: true, data: surchargeState(b) });
+});
+
+const changeBookingSurcharge = (op) => handle(async (req, res) => {
+  const b = await loadBooking(req.params.id);
+  if (!b) return fail(res, 404, 'Booking not found');
+  try {
+    await bookingPricing().proposeSurchargeChange(b, { op, key: req.params.key, fields: req.body || {} }, req.user);
+  } catch (e) {
+    if (e.httpStatus) return fail(res, e.httpStatus, e.message, e.body || {});
+    throw e;
+  }
+  await b.reload();
+  res.status(op === 'add' ? 201 : 200).json({
+    success: true,
+    message: 'Saved. The customer must accept the revised total before paying.',
+    data: surchargeState(b),
+  });
+});
+// POST   /admin/bookings/:id/surcharges        { name, reason?, type, value }
+// PUT    /admin/bookings/:id/surcharges/:key   { name?, reason?, type?, value? }  (override)
+// DELETE /admin/bookings/:id/surcharges/:key
+exports.addBookingSurcharge = changeBookingSurcharge('add');
+exports.overrideBookingSurcharge = changeBookingSurcharge('override');
+exports.removeBookingSurcharge = changeBookingSurcharge('remove');
+
+// Customer view of the pending price change: GET /bookings/:id/price-revision
+exports.getPriceRevision = handle(async (req, res) => {
+  const b = await loadBooking(req.params.id);
+  if (!b || b.customer_id !== req.user.id) return fail(res, 404, 'Booking not found');
+  const rev = bookingPricing().revisionOf(b);
+  if (!rev) return res.json({ success: true, data: { status: 'none' } });
+  res.json({
+    success: true,
+    data: {
+      status: rev.status,
+      before_total: rev.before_total,
+      after_total: rev.after_total,
+      surcharges_before: rev.surcharges_before,
+      surcharges_after: rev.surcharges_after,
+      lines: rev.status === 'pending' ? rev.snapshot?.lines || null : null,
+      proposed_at: rev.proposed_at,
+    },
+  });
+});
+
+// POST /bookings/:id/price-revision/accept { expected_total? }
+exports.acceptPriceRevision = handle(async (req, res) => {
+  const b = await loadBooking(req.params.id);
+  if (!b || b.customer_id !== req.user.id) return fail(res, 404, 'Booking not found');
+  try {
+    const r = await bookingPricing().acceptRevision(b, req.user, req.body?.expected_total);
+    res.json({ success: true, message: `New total ₹${r.total.toFixed(0)} accepted. You can pay now.`, data: { total_amount: r.total } });
+  } catch (e) {
+    if (e.httpStatus) return fail(res, e.httpStatus, e.message, e.body || {});
+    throw e;
+  }
+});
+
+// POST /bookings/:id/price-revision/decline
+exports.declinePriceRevision = handle(async (req, res) => {
+  const b = await loadBooking(req.params.id);
+  if (!b || b.customer_id !== req.user.id) return fail(res, 404, 'Booking not found');
+  try {
+    await bookingPricing().declineRevision(b, req.user);
+    res.json({ success: true, message: 'Declined. Your booking keeps its original price; our team will contact you.' });
+  } catch (e) {
+    if (e.httpStatus) return fail(res, e.httpStatus, e.message, e.body || {});
+    throw e;
+  }
 });

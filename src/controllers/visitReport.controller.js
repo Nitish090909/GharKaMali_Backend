@@ -13,6 +13,8 @@ const {
 const Q = require('../services/visitQuality.service');
 const { createTask } = require('../services/opsTasks.service');
 
+const pestControl = require('../services/pestControl.service');
+
 const fail = (res, code, message, extra) => res.status(code).json({ success: false, message, ...(extra || {}) });
 // done = Yes/Done; no = not done; not_required; recommended (pest control).
 const CHECK_STATUSES = ['done', 'not_required', 'no', 'recommended'];
@@ -143,7 +145,9 @@ async function buildFullReport(bookingId, { viewer = 'staff' } = {}) {
       other: photos.filter(p => !['before', 'after'].includes(p.type))
     },
     customer_requests: requests,
-    next_action: checklist ? { note: checklist.next_action, date: checklist.next_action_date } : null
+    next_action: checklist ? { note: checklist.next_action, date: checklist.next_action_date } : null,
+    // Ruling D4: inspection every visit, treatment only when paid for.
+    pest_control: pestControl.reportSection(await pestControl.pestContext(booking), checklist, health)
   };
 }
 exports.buildFullReport = buildFullReport;
