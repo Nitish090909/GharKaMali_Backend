@@ -56,8 +56,54 @@ const GardenerProfile = sequelize.define('GardenerProfile', {
   is_available: { type: DataTypes.BOOLEAN, defaultValue: true },
   current_latitude: { type: DataTypes.DECIMAL(10, 8) },
   current_longitude: { type: DataTypes.DECIMAL(11, 8) },
-  last_location_update: { type: DataTypes.DATE }
+  last_location_update: { type: DataTypes.DATE },
+  // ── Gardener policy v1.1: engagement model + onboarding state ──
+  // NULL engagement_model/status = legacy gardener not yet on the policy.
+  engagement_model: { type: DataTypes.ENUM('SALARIED', 'COMMISSION', 'DAY_BASED') },
+  engagement_status: { type: DataTypes.ENUM('PENDING', 'ACTIVE', 'SUSPENDED', 'EXITED') },
+  monthly_salary_paise: { type: DataTypes.INTEGER },          // Model A, within policy min–max
+  available_days: { type: DataTypes.JSON },                    // Model C: ['mon','sun',...]
+  model_selected_at: { type: DataTypes.DATE },
+  model_policy_version: { type: DataTypes.INTEGER },           // policy version at selection
+  tnc_version: { type: DataTypes.STRING(20) },
+  tnc_accepted_at: { type: DataTypes.DATE },
+  fee_status: { type: DataTypes.ENUM('unpaid', 'partial', 'paid', 'waived'), defaultValue: 'unpaid' },
+  fee_paid_paise: { type: DataTypes.INTEGER, defaultValue: 0 }
 }, { tableName: 'gardener_profiles' });
+
+// ─── GARDENER CONSENT LOG (policy 12a.5) ─────────────────────────────────────
+// One row per acceptance: who, which T&C version, model, language, device,
+// server timestamp (created_at). Never updated or deleted.
+const GardenerConsent = sequelize.define('GardenerConsent', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  consent_type: { type: DataTypes.STRING(30), defaultValue: 'tnc' },
+  tnc_version: { type: DataTypes.STRING(20) },
+  engagement_model: { type: DataTypes.STRING(20) },
+  policy_version: { type: DataTypes.INTEGER },
+  language: { type: DataTypes.STRING(10) },
+  device: { type: DataTypes.STRING(200) },
+  ip: { type: DataTypes.STRING(45) },
+  // Onboarding Pack part B: the separately-ticked boxes (terms, conduct,
+  // deductions, data consent) and the OTP e-signature reference.
+  scopes: { type: DataTypes.JSON },
+  otp_reference: { type: DataTypes.STRING(50) }
+}, { tableName: 'gardener_consents', underscored: true });
+
+// ─── GARDENER FEE LEDGER (policy §6) ─────────────────────────────────────────
+// Registration-fee money trail: payments, refunds, waivers. Amounts in paise.
+const GardenerFeeLedger = sequelize.define('GardenerFeeLedger', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  entry_type: { type: DataTypes.ENUM('payment', 'refund', 'waiver'), allowNull: false },
+  amount_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  method: { type: DataTypes.STRING(30) },                      // cash | upi | bank | razorpay
+  reference: { type: DataTypes.STRING(100) },
+  instalment_no: { type: DataTypes.INTEGER },
+  notes: { type: DataTypes.TEXT },
+  recorded_by: { type: DataTypes.INTEGER },
+  recorded_by_name: { type: DataTypes.STRING(100) }
+}, { tableName: 'gardener_fee_ledger', underscored: true });
 
 // ─── SERVICE ZONE ─────────────────────────────────────────────────────────────
 const ServiceZone = sequelize.define('ServiceZone', {
@@ -1441,6 +1487,8 @@ module.exports = {
   PriceHikeLog,
   Tagline,
   Banner,
+  GardenerConsent,
+  GardenerFeeLedger,
   Tag,
   Faq,
   BookingLog,

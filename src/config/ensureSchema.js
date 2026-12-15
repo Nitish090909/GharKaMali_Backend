@@ -118,6 +118,18 @@ const STATEMENTS = [
   'ALTER TABLE leads ADD COLUMN assigned_at DATETIME NULL',
   'ALTER TABLE leads ADD COLUMN assigned_by_name VARCHAR(100) NULL',
   'ALTER TABLE leads ADD COLUMN assigned_via VARCHAR(20) NULL',
+  // Gardener policy v1.1: engagement models (A/B/C), T&C consent and the
+  // registration-fee state on the profile. NULL model/status = legacy gardener.
+  "ALTER TABLE gardener_profiles ADD COLUMN engagement_model ENUM('SALARIED','COMMISSION','DAY_BASED') NULL",
+  "ALTER TABLE gardener_profiles ADD COLUMN engagement_status ENUM('PENDING','ACTIVE','SUSPENDED','EXITED') NULL",
+  'ALTER TABLE gardener_profiles ADD COLUMN monthly_salary_paise INT NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN available_days JSON NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN model_selected_at DATETIME NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN model_policy_version INT NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN tnc_version VARCHAR(20) NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN tnc_accepted_at DATETIME NULL',
+  "ALTER TABLE gardener_profiles ADD COLUMN fee_status ENUM('unpaid','partial','paid','waived') NOT NULL DEFAULT 'unpaid'",
+  'ALTER TABLE gardener_profiles ADD COLUMN fee_paid_paise INT NOT NULL DEFAULT 0',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

@@ -12,6 +12,7 @@ const contentCtrl = require('../controllers/content.controller');
 const shopCtrl = require('../controllers/shop.controller');
 const taglineCtrl = require('../controllers/tagline.controller');
 const bannerCtrl = require('../controllers/banner.controller');
+const engagementCtrl = require('../controllers/gardenerEngagement.controller');
 const fieldCtrl = require('../controllers/field.controller');
 const { dateRangeWhere } = require('../utils/dateRange');
 
@@ -1999,6 +2000,18 @@ router.put('/admin/addons/:id', authenticate, authorize('admin'), validate(V.adm
 });
 
 // ── GARDENER PROFILE (dedicated gardener routes) ──────────────────────────────
+// ─── GARDENER ENGAGEMENT (policy v1.1: models A/B/C, T&C, registration fee) ──
+router.get('/gardener/engagement/models', authenticate, authorize('gardener'), engagementCtrl.getModelCards);
+router.get('/gardener/engagement', authenticate, authorize('gardener'), engagementCtrl.getMyEngagement);
+router.post('/gardener/engagement/select', authenticate, authorize('gardener'), engagementCtrl.selectModel);
+router.post('/gardener/engagement/accept-tnc', authenticate, authorize('gardener'), engagementCtrl.acceptTnc);
+router.get('/admin/gardener-policy', authenticate, authorize('admin'), engagementCtrl.getPolicy);
+router.put('/admin/gardener-policy', authenticate, authorize('admin'), engagementCtrl.savePolicy);
+router.get('/admin/gardener-policy/engagements', authenticate, authorize('admin'), engagementCtrl.listEngagements);
+router.patch('/admin/gardeners/:id/engagement', authenticate, authorize('admin'), engagementCtrl.updateEngagement);
+router.get('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.getFeeLedger);
+router.post('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.recordFee);
+
 router.get('/gardener/profile', authenticate, authorize('gardener'), async (req, res) => {
   try {
     const { GardenerProfile, User, Geofence, GardenerZone } = require('../models');
