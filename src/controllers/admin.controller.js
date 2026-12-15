@@ -707,8 +707,17 @@ exports.updateZone = async (req, res) => {
 };
 
 // ── PLAN MANAGEMENT ───────────────────────────────────────────────────────────
+// Fixed monthly/annual plans were retired on 15 Dec 2026 — monthly prices live
+// in the matrix (Pricing → Monthly matrix), and the one monthly card is
+// generated from it. Only one-time (ondemand) plans are edited here.
+const MATRIX_SLUG = 'monthly-care-matrix';
+const retiredPlanMsg = 'Fixed monthly plans are retired. Edit monthly prices in the monthly price matrix instead.';
+
 exports.createPlan = async (req, res) => {
   try {
+    if ((req.body.plan_type || 'subscription') === 'subscription') {
+      return res.status(400).json({ success: false, message: retiredPlanMsg });
+    }
     const plan = await ServicePlan.create(req.body);
     res.status(201).json({ success: true, data: plan });
   } catch (err) {
@@ -720,6 +729,9 @@ exports.updatePlan = async (req, res) => {
   try {
     const oldPlan = await ServicePlan.findByPk(req.params.id);
     if (!oldPlan) return res.status(404).json({ success: false, message: 'Plan not found' });
+    if (oldPlan.plan_type === 'subscription' || req.body.plan_type === 'subscription') {
+      return res.status(400).json({ success: false, message: retiredPlanMsg });
+    }
     // DECIMAL comes back from Sequelize as a string — compare numerically so an
     // unchanged price doesn't log a spurious price hike on every save.
     if (req.body.price != null && Number(req.body.price) !== Number(oldPlan.price)) {
@@ -745,6 +757,9 @@ exports.deletePlan = async (req, res) => {
     const { ServicePlan, Subscription } = require('../models');
     const plan = await ServicePlan.findByPk(req.params.id);
     if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
+    if (plan.slug === MATRIX_SLUG) {
+      return res.status(400).json({ success: false, message: 'The Monthly Plant Care card is generated from the price matrix and cannot be deleted.' });
+    }
 
     // Plans referenced by subscriptions can't be hard-deleted (it would orphan
     // them) — deactivate so it disappears from the app while history is kept.
@@ -782,6 +797,11 @@ exports.setPlanActive = async (req, res) => {
     const plan = await ServicePlan.findByPk(req.params.id);
     if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
     const active = req.body.is_active === true || req.body.is_active === 'true' || req.body.is_active === 1;
+    if (plan.plan_type === 'subscription') {
+      return res.status(400).json({ success: false, message: plan.slug === MATRIX_SLUG
+        ? 'The Monthly Plant Care card follows the price matrix and is always shown.'
+        : retiredPlanMsg });
+    }
     await plan.update({ is_active: active });
     res.json({ success: true, data: plan, message: active ? 'Plan reactivated' : 'Plan deactivated' });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }

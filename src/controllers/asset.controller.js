@@ -162,10 +162,10 @@ exports.allocate = async (req, res) => {
       allocation_id: allocation.id, note: req.body.note,
       details: { gardener_id, gardener_name: gardener.name, quantity: allocation.quantity }
     });
-    require('../services/notification.service').notifyUser(gardener_id, {
+    require('../services/notification.service').notifyUserEverywhere(gardener_id, {
       title: '🛠️ Tool Issued to You',
       body: `${asset.name} (${asset.asset_code}) has been issued to you. Open My Tools to acknowledge receipt.`,
-      type: 'info', data: { allocation_id: allocation.id }
+      type: 'info', data: { type: 'asset_issued', screen: 'my_tools', allocation_id: allocation.id }
     }).catch(() => {});
     res.json({ success: true, message: `${asset.asset_code} issued to ${gardener.name}`, data: allocation });
   } catch (err) { fail(res, 500, err.message); }
@@ -226,10 +226,10 @@ exports.transfer = async (req, res) => {
       allocation_id: allocation.id, note: req.body.note,
       details: { from_gardener_id: from.gardener_id, to_gardener_id: to.id }
     });
-    require('../services/notification.service').notifyUser(to.id, {
+    require('../services/notification.service').notifyUserEverywhere(to.id, {
       title: '🛠️ Tool Transferred to You',
       body: `${asset.name} (${asset.asset_code}) is now your responsibility. Acknowledge it in My Tools.`,
-      type: 'info', data: { allocation_id: allocation.id }
+      type: 'info', data: { type: 'asset_issued', screen: 'my_tools', allocation_id: allocation.id }
     }).catch(() => {});
     res.json({ success: true, message: `${asset.asset_code} transferred to ${to.name}`, data: allocation });
   } catch (err) { fail(res, 500, err.message); }

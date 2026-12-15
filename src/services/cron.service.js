@@ -11,9 +11,13 @@ const { sendWhatsApp, templates } = require('./otp.service');
 cron.schedule('0 0 * * *', async () => {
   console.log('[CRON] Checking expired subscriptions...');
   try {
-    const expired = await Subscription.findAll({
+    const candidates = await Subscription.findAll({
       where: { status: 'active', end_date: { [Op.lt]: new Date() } }
     });
+    // Auto-renewing monthly (matrix) plans are owned by the renewal engine,
+    // which keeps them alive through the payment grace period.
+    const { isRenewable } = require('./subscriptionRenewal.service');
+    const expired = candidates.filter((s) => !isRenewable(s));
     for (const sub of expired) {
       await sub.update({ status: 'expired' });
       const customer = await User.findByPk(sub.customer_id);
@@ -398,4 +402,14 @@ cron.schedule('0 9 7 * *', async () => {
     });
     console.log(`[CRON] Payout-due alert: ${unpaid.length} unpaid statements`);
   } catch (err) { console.error('[CRON] Payout-due alert error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// ── Monthly plan renewals — daily 10:00 IST ─────────────────────────────────
+// Prepares next month (notice + recharge reminder), charges wallet → autopay,
+// retries through the grace period, then lets unpaid plans lapse.
+cron.schedule('0 10 * * *', async () => {
+  try {
+    const r = await require('./subscriptionRenewal.service').runDaily();
+    console.log(`[CRON] Renewals: prepared ${r.prepared.created}, attempted ${r.charged.length}, expired ${r.expired.expired}`);
+  } catch (err) { console.error('[CRON] Renewal run error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });

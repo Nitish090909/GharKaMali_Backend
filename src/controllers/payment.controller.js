@@ -297,6 +297,17 @@ async function fulfillPayment(payment, gatewayResponse) {
     } catch (e) {
       if (e?.name !== 'SequelizeUniqueConstraintError') throw e;
     }
+    // A recharge may be what an overdue plan renewal was waiting for.
+    require('../services/subscriptionRenewal.service').onWalletTopup(payment.user_id)
+      .catch((e) => console.error('[renewal] top-up hook failed:', e.message));
+    return;
+  }
+
+  // Monthly-plan renewal charged on autopay: renew the plan, nothing else.
+  let renewalId = null;
+  try { renewalId = payment.notes && JSON.parse(payment.notes).renewal_id; } catch (_) { /* not JSON */ }
+  if (renewalId) {
+    await require('../services/subscriptionRenewal.service').fulfillRenewal(renewalId, payment.id, 'autopay');
     return;
   }
 
@@ -526,10 +537,31 @@ exports.razorpayWebhook = async (req, res) => {
 
     const event = req.body.event;
     const entity = req.body.payload && req.body.payload.payment && req.body.payload.payment.entity;
+
+    // Autopay mandate lifecycle (UPI tokens confirm asynchronously).
+    if (event && event.startsWith('token.')) {
+      const token = req.body.payload?.token?.entity;
+      try { await require('../services/autopay.service').onTokenEvent(event, token); }
+      catch (e) { console.error('[webhook] token event failed:', e.message); }
+      return res.json({ success: true });
+    }
+    // A recurring renewal charge was declined.
+    if (event === 'payment.failed' && entity && entity.order_id) {
+      try {
+        await require('../services/subscriptionRenewal.service')
+          .onRecurringPaymentFailed(entity.order_id, entity.error_description || entity.error_reason);
+      } catch (e) { console.error('[webhook] renewal failure handling failed:', e.message); }
+      return res.json({ success: true });
+    }
+
     if ((event === 'payment.captured' || event === 'order.paid') && entity && entity.order_id) {
       const payment = await Payment.findOne({ where: { transaction_id: entity.order_id } });
+      const autopaySetup = !payment
+        && await require('../services/autopay.service').onSetupPaymentCaptured(entity.order_id, entity.id).catch(() => false);
       if (payment) {
         await fulfillPayment(payment, { razorpay_order_id: entity.order_id, razorpay_payment_id: entity.id, source: 'webhook' });
+      } else if (autopaySetup) {
+        // ₹1 autopay authorisation — handled above.
       } else {
         // Not a Payment order — may be a gardener TIP (separate ledger).
         try {

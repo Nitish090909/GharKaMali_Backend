@@ -31,6 +31,24 @@ const notifyUser = async (userId, payload) => {
 };
 
 /**
+ * Notify a user everywhere: the in-app inbox (app notification list + website
+ * bell, via notifyUser) AND a phone push through FCM. data.type lets the apps
+ * route the tap. Push failures never throw.
+ */
+const notifyUserEverywhere = async (userId, payload) => {
+  const notification = await notifyUser(userId, payload);
+  try {
+    const { User } = require('../models');
+    const u = await User.findByPk(userId, { attributes: ['fcm_token'] });
+    if (u?.fcm_token) {
+      const { sendPush } = require('./push.service');
+      await sendPush(u.fcm_token, payload.title, payload.body, payload.data || {});
+    }
+  } catch (e) { console.error('[notify] push failed:', e.message); }
+  return notification;
+};
+
+/**
  * Send notification to all admins
  */
 const notifyAdmins = async (payload) => {
@@ -104,6 +122,7 @@ const notifyAll = async (payload) => {
 module.exports = {
   init,
   notifyUser,
+  notifyUserEverywhere,
   notifyAdmins,
   notifyGeofence,
   notifyAll

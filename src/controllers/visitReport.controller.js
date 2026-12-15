@@ -275,7 +275,7 @@ exports.respondToQuote = async (req, res) => {
     await row.update({ status, status_history: pushHistory(row, status, req.user.id) });
     require('../services/notification.service').notifyAdmins({
       title: action === 'approve' ? '✅ Request Quote Approved' : '❌ Request Quote Rejected',
-      body: `Customer ${action}d the ₹${((row.quote_amount_paise || 0) / 100).toFixed(0)} quote on request #${row.id} (${row.category}).`,
+      body: `Customer ${status} the ₹${((row.quote_amount_paise || 0) / 100).toFixed(0)} quote on request #${row.id} (${row.category}).`,
       type: 'info', data: { customer_request_id: row.id }
     }).catch(() => {});
     res.json({ success: true, message: `Quote ${status}`, data: row });
@@ -329,10 +329,10 @@ exports.adminUpdateRequest = async (req, res) => {
         rejected: 'Your request could not be taken up. Contact support for details.'
       };
       if (bodyByStatus[updates.status]) {
-        require('../services/notification.service').notifyUser(row.customer_id, {
+        require('../services/notification.service').notifyUserEverywhere(row.customer_id, {
           title: '🛒 Request Update',
           body: bodyByStatus[updates.status],
-          type: 'info', data: { customer_request_id: row.id }
+          type: 'info', data: { type: 'customer_request', screen: 'requests', customer_request_id: row.id }
         }).catch(() => {});
       }
     }

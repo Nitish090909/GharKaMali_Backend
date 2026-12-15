@@ -148,7 +148,11 @@ function generateVisitDates({ visits, weekdays, start_date }) {
     const e = new Error('Pick one preferred weekday'); e.status = 400; throw e;
   }
 
-  const from = toUTC(start_date) || addDays(toUTC(new Date().toISOString().slice(0, 10)), 1);
+  // Never plan a visit before tomorrow (IST), whatever start date was sent.
+  const { tomorrowIST } = require('./availability.service');
+  const earliest = toUTC(tomorrowIST());
+  const asked = toUTC(start_date);
+  const from = asked && asked > earliest ? asked : earliest;
   let dates = [];
   if (v === 8) {
     const [a, b] = unique.map((w) => firstOnOrAfter(from, WEEKDAYS[w]));
@@ -162,8 +166,45 @@ function generateVisitDates({ visits, weekdays, start_date }) {
   return { weekdays: unique, dates: dates.map(fmt), weekend_count: dates.filter(isWeekend).length };
 }
 
+// Swap individual generated dates for customer-picked alternatives. Each
+// replacement must sit within ±ALT_WINDOW_DAYS of the date it replaces, be
+// tomorrow or later, and not collide with another planned date.
+function applyDateOverrides(dates, overrides) {
+  if (!overrides || typeof overrides !== 'object' || !Object.keys(overrides).length) return dates;
+  const { ALT_WINDOW_DAYS, tomorrowIST } = require('./availability.service');
+  const minDate = tomorrowIST();
+  const out = [...dates];
+  for (const [from, to] of Object.entries(overrides)) {
+    const i = out.indexOf(from);
+    if (i === -1) { const e = new Error(`${from} is not one of the planned visit dates`); e.status = 400; throw e; }
+    const a = toUTC(from), b = toUTC(to);
+    if (!b) { const e = new Error(`Invalid replacement date for ${from}`); e.status = 400; throw e; }
+    if (Math.abs(b - a) / 86400000 > ALT_WINDOW_DAYS) {
+      const e = new Error(`A replacement for ${from} must be within ${ALT_WINDOW_DAYS} days of it`); e.status = 400; throw e;
+    }
+    if (to < minDate) { const e = new Error('Replacement dates must be from tomorrow onwards'); e.status = 400; throw e; }
+    out[i] = to;
+  }
+  if (new Set(out).size !== out.length) { const e = new Error('Two visits cannot fall on the same day'); e.status = 400; throw e; }
+  return out.sort();
+}
+
+// Last day of a monthly period that starts on `startIso` (start + 1 month − 1 day).
+function periodEnd(startIso) {
+  const d = toUTC(startIso);
+  const y = d.getUTCFullYear(), mo = d.getUTCMonth(), day = d.getUTCDate();
+  const lastOfNext = new Date(Date.UTC(y, mo + 2, 0)).getUTCDate();
+  return fmt(addDays(new Date(Date.UTC(y, mo + 1, Math.min(day, lastOfNext))), -1));
+}
+
 // ── Quote: the single source of truth for the payable amount ────────────────
-async function quote({ plants, visits, weekdays, start_date, coupon_code }) {
+// With a location (geofence_id and/or service_latitude/longitude) the quote
+// also carries `availability` for every planned date; checkout is refused
+// unless every date is open.
+async function quote({
+  plants, visits, weekdays, start_date, coupon_code, date_overrides,
+  geofence_id, zone_id, service_latitude, service_longitude,
+}) {
   const m = await getMatrix();
   const tier = m.tiers.find((t) => t.plants === Number(plants));
   if (!tier) { const e = new Error('Please choose one of the offered plant quantities'); e.status = 400; throw e; }
@@ -171,7 +212,25 @@ async function quote({ plants, visits, weekdays, start_date, coupon_code }) {
   if (!Number.isFinite(base)) { const e = new Error(`${visits} visits/month is not offered for ${tier.plants} plants`); e.status = 400; throw e; }
 
   const schedule = generateVisitDates({ visits, weekdays, start_date });
+  schedule.dates = applyDateOverrides(schedule.dates, date_overrides);
+  schedule.weekend_count = schedule.dates.filter((d) => isWeekend(toUTC(d))).length;
   const weekend_surcharge = schedule.weekend_count * m.weekend_surcharge;
+
+  let availability = { checked: false };
+  const location = {
+    geofence_id: geofence_id || zone_id || null,
+    lat: service_latitude, lng: service_longitude,
+  };
+  const hasLocation = location.geofence_id
+    || (Number.isFinite(parseFloat(location.lat)) && Number.isFinite(parseFloat(location.lng)));
+  if (hasLocation) {
+    availability = await require('./availability.service').checkSchedule({
+      location,
+      dates: schedule.dates,
+      currentWeekdays: schedule.weekdays,
+      generate: (wd) => generateVisitDates({ visits, weekdays: [wd], start_date }).dates,
+    });
+  }
 
   // Coupon (scope 'subscription') validates against the pre-GST base.
   let discount = 0, coupon = null;
@@ -204,6 +263,8 @@ async function quote({ plants, visits, weekdays, start_date, coupon_code }) {
     gst_rate: m.gst_rate,
     gst,
     total,
+    period_end: periodEnd(schedule.dates[0]),
+    availability,
   };
 }
 
@@ -228,19 +289,84 @@ async function ensureMatrixPlan() {
   return plan;
 }
 
-// Create the first month's visit bookings for an ACTIVE matrix subscription.
-// Idempotent: skips when the subscription already has any booking.
+// The matrix anchor plan doubles as the ONE monthly card customers see on the
+// app and website ("Monthly Plant Care — from ₹X / month"). Tapping a
+// subscription card already opens the 3-step builder on both, so this needs no
+// app release. Kept in step with the matrix on every save.
+async function syncMatrixPlanCard() {
+  const m = await getMatrix();
+  const plan = await ensureMatrixPlan();
+  const prices = m.tiers.flatMap((t) => Object.values(t.prices).map(Number)).filter((n) => n > 0);
+  const plantsMin = Math.min(...m.tiers.map((t) => t.plants));
+  const plantsMax = Math.max(...m.tiers.map((t) => t.plants));
+  const visitOpts = [...new Set(m.tiers.flatMap((t) => Object.keys(t.prices).map(Number)))].sort((a, b) => a - b);
+  await plan.update({
+    name: 'Monthly Plant Care',
+    tagline: 'Build your own plan — your plants, your visits, your days',
+    plan_summary: 'Custom monthly plan',
+    description: 'Choose how many plants you have, how many visits you want each month and your preferred day(s). The price is worked out for your exact choices.',
+    price: prices.length ? Math.min(...prices) : 0,
+    price_subtitle: 'per month, onwards',
+    visits_per_month: 0,
+    max_plants: plantsMax,
+    duration_days: 30,
+    is_best_value: true,
+    button_text: 'Build my plan',
+    features: [
+      `${plantsMin} to ${plantsMax} plants`,
+      `${visitOpts.join(', ').replace(/, (\d+)$/, ' or $1')} visits a month`,
+      'Pick your visit day(s) — gardener availability checked before you pay',
+      'Compost included every month',
+      `₹${m.weekend_surcharge} extra only for visits on Saturday or Sunday`,
+      'Renews monthly from your wallet, with autopay as backup',
+    ],
+    is_active: true,
+  });
+  return plan;
+}
+
+// Remove every fixed subscription plan (monthly AND annual). Plans no
+// subscription ever used are deleted outright; plans that existing customers
+// bought are kept only as hidden history (deleting them would orphan those
+// subscriptions and their invoices). Then publish the matrix card.
+async function retireLegacyPlans() {
+  const { ServicePlan, Subscription } = require('../models');
+  const { Op } = require('sequelize');
+  const legacy = await ServicePlan.findAll({
+    where: { plan_type: 'subscription', slug: { [Op.or]: [{ [Op.ne]: 'monthly-care-matrix' }, { [Op.is]: null }] } },
+  });
+  const deleted = [], hidden = [];
+  for (const p of legacy) {
+    const inUse = await Subscription.count({ where: { plan_id: p.id } });
+    if (!inUse) {
+      try { await p.destroy(); deleted.push(p.name); continue; } catch { /* referenced elsewhere */ }
+    }
+    await p.update({ is_active: false });
+    hidden.push(p.name);
+  }
+  await syncMatrixPlanCard();
+  return { deleted, hidden };
+}
+
+// Create visit bookings for an ACTIVE matrix subscription's planned_dates.
+// Idempotent per date, so it serves both the first month and every renewal.
 async function scheduleSubscriptionVisits(subscriptionId) {
   const { Subscription, Booking } = require('../models');
+  const { Op } = require('sequelize');
   const sub = await Subscription.findByPk(subscriptionId);
   if (!sub || sub.status !== 'active') return { created: 0 };
-  const dates = Array.isArray(sub.planned_dates) ? sub.planned_dates : [];
-  if (!dates.length) return { created: 0 };
-  const existing = await Booking.count({ where: { subscription_id: sub.id } });
-  if (existing > 0) return { created: 0, skipped: 'already scheduled' };
+  const allDates = Array.isArray(sub.planned_dates) ? sub.planned_dates : [];
+  if (!allDates.length) return { created: 0 };
+  const existing = await Booking.findAll({
+    where: { subscription_id: sub.id, scheduled_date: { [Op.in]: allDates } },
+    attributes: ['scheduled_date'], raw: true,
+  });
+  const have = new Set(existing.map((b) => String(b.scheduled_date).slice(0, 10)));
+  const dates = allDates.filter((d) => !have.has(d));
+  if (!dates.length) return { created: 0, skipped: 'already scheduled' };
 
   const snapshot = sub.plan_snapshot || {};
-  const basePerVisit = Math.round(((Number(snapshot.base_price) || 0) / dates.length) * 100) / 100;
+  const basePerVisit = Math.round(((Number(snapshot.base_price) || 0) / allDates.length) * 100) / 100;
   const surchargePerWeekendVisit = Number(snapshot.weekend_surcharge_per_visit) || 0;
   const genOTP = () => Math.floor(1000 + Math.random() * 9000).toString();
   const genNumber = () => `GKM${Date.now().toString().slice(-8)}${Math.floor(Math.random() * 90 + 10)}`.slice(0, 20);
@@ -276,6 +402,6 @@ async function scheduleSubscriptionVisits(subscriptionId) {
 }
 
 module.exports = {
-  DEFAULT_MATRIX, getMatrix, saveMatrix, quote, generateVisitDates,
-  ensureMatrixPlan, scheduleSubscriptionVisits, MATRIX_KEY,
+  DEFAULT_MATRIX, getMatrix, saveMatrix, quote, generateVisitDates, periodEnd,
+  ensureMatrixPlan, syncMatrixPlanCard, retireLegacyPlans, scheduleSubscriptionVisits, MATRIX_KEY,
 };

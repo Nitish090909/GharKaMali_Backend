@@ -391,6 +391,60 @@ const Subscription = sequelize.define('Subscription', {
   plan_snapshot: { type: DataTypes.JSON }
 }, { tableName: 'subscriptions' });
 
+// ─── SUBSCRIPTION RENEWAL (monthly matrix plans) ─────────────────────────────
+// One row per upcoming billing period. Created a few days before the period
+// starts with the next month's dates (already availability-checked) and the
+// amount at the current matrix price; charged from the wallet first, then the
+// customer's autopay mandate. Unique per (subscription, period_start) so the
+// daily jobs can re-run safely.
+const SubscriptionRenewal = sequelize.define('SubscriptionRenewal', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  subscription_id: { type: DataTypes.INTEGER, allowNull: false },
+  customer_id: { type: DataTypes.INTEGER, allowNull: false },
+  period_start: { type: DataTypes.DATEONLY, allowNull: false },
+  period_end: { type: DataTypes.DATEONLY, allowNull: false },
+  visit_dates: { type: DataTypes.JSON },
+  unavailable_dates: { type: DataTypes.JSON },     // dates kept despite no capacity (ops follow-up)
+  amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
+  quote: { type: DataTypes.JSON },
+  status: {
+    type: DataTypes.ENUM('scheduled', 'charging', 'failed', 'paid', 'expired', 'cancelled'),
+    defaultValue: 'scheduled'
+  },
+  method: { type: DataTypes.STRING(20) },          // wallet | autopay
+  payment_id: { type: DataTypes.INTEGER },
+  attempts: { type: DataTypes.INTEGER, defaultValue: 0 },
+  last_attempt_at: { type: DataTypes.DATE },
+  last_error: { type: DataTypes.STRING(255) },
+  notice_sent_at: { type: DataTypes.DATE },
+  reminder_sent_on: { type: DataTypes.DATEONLY },  // last recharge reminder (one a day)
+  paid_at: { type: DataTypes.DATE }
+}, {
+  tableName: 'subscription_renewals',
+  indexes: [{ unique: true, fields: ['subscription_id', 'period_start'] }, { fields: ['status'] }]
+});
+
+// ─── AUTOPAY MANDATE (Razorpay recurring token) ──────────────────────────────
+// Card / UPI Autopay token used to charge a renewal when the wallet can't
+// cover it. Created 'pending' when the customer starts setup; 'active' once
+// Razorpay confirms the token (immediately for cards, via webhook for UPI).
+const AutopayMandate = sequelize.define('AutopayMandate', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  user_id: { type: DataTypes.INTEGER, allowNull: false },
+  razorpay_customer_id: { type: DataTypes.STRING(40), allowNull: false },
+  auth_order_id: { type: DataTypes.STRING(40), unique: true },
+  token_id: { type: DataTypes.STRING(40) },
+  method: { type: DataTypes.STRING(20) },          // upi | card
+  status: {
+    type: DataTypes.ENUM('pending', 'active', 'paused', 'cancelled', 'failed'),
+    defaultValue: 'pending'
+  },
+  max_amount_paise: { type: DataTypes.INTEGER },
+  expires_at: { type: DataTypes.DATE },
+  details: { type: DataTypes.JSON },               // { vpa } or { last4, network }
+  last_used_at: { type: DataTypes.DATE }
+}, { tableName: 'autopay_mandates', indexes: [{ fields: ['user_id', 'status'] }] });
+
 // ─── BOOKING / JOB ────────────────────────────────────────────────────────────
 const Booking = sequelize.define('Booking', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -1549,6 +1603,10 @@ Subscription.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
 Subscription.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
 Subscription.belongsTo(User, { foreignKey: 'preferred_gardener_id', as: 'gardener' });
 Subscription.hasMany(Booking, { foreignKey: 'subscription_id', as: 'bookings' });
+Subscription.hasMany(SubscriptionRenewal, { foreignKey: 'subscription_id', as: 'renewals', constraints: false });
+SubscriptionRenewal.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subscription', constraints: false });
+SubscriptionRenewal.belongsTo(User, { foreignKey: 'customer_id', as: 'customer', constraints: false });
+AutopayMandate.belongsTo(User, { foreignKey: 'user_id', as: 'user', constraints: false });
 
 GardenerZone.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 GardenerZone.belongsTo(Geofence, { foreignKey: 'geofence_id', as: 'geofence' });
@@ -1692,6 +1750,8 @@ ManualInvoice.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 ManualInvoice.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subscription' });
 
 module.exports = {
+  SubscriptionRenewal,
+  AutopayMandate,
   DispatchOffer,
   VisitChecklistResponse,
   CustomerRequest,

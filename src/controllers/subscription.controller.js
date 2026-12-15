@@ -32,6 +32,21 @@ exports.subscribe = async (req, res) => {
     // the payment verification/webhook. Other paths activate immediately.
     const pendingPayment = payment_method === 'razorpay';
 
+    // Fixed monthly/annual plans were retired on 15 Dec 2026: monthly care is
+    // built and priced in the 3-step planner (/monthly-plans/*). Never let a
+    // fixed card price (or a free non-online path) create a subscription.
+    const requested = await ServicePlan.findByPk(plan_id);
+    if (!requested || !requested.is_active) return res.status(404).json({ success: false, message: 'Plan not found' });
+    if (requested.plan_type === 'subscription') {
+      return res.status(410).json({
+        success: false, code: 'USE_MONTHLY_PLANNER',
+        message: 'Monthly plans are now built to your needs — choose your plants, visits and days in the monthly planner.',
+      });
+    }
+    if (!pendingPayment) {
+      return res.status(400).json({ success: false, message: 'Please pay online to subscribe' });
+    }
+
     // Auto-save address to user profile
     const addressCtrl = require('./address.controller');
     await addressCtrl.smartSaveAddress(req.user.id, {

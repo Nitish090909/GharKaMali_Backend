@@ -70,6 +70,9 @@ const DEFAULT_POLICY = {
     halfway_reminder: 1,              // 1 = remind at half the window
     alert_after_minutes: 30,          // ops alert if still unaccepted
     new_gardener_rating: 4.0,
+    // Visits one gardener can take in a 9–6 day; drives the availability
+    // check customers see before paying for a monthly plan.
+    daily_visit_capacity: 6,
     // Ranking weights (sum need not be 100; normalised at use).
     rank_weights: { proximity: 35, cluster: 25, quality: 20, reliability: 10, fairness: 10 },
   },
@@ -106,7 +109,7 @@ const DEFAULT_POLICY = {
 const MUST_BE_POSITIVE = new Set([
   'dispatch.wave_size', 'dispatch.waves', 'dispatch.window_minutes_near',
   'dispatch.window_minutes_far', 'dispatch.near_threshold_hours',
-  'dispatch.radius_km', 'dispatch.expanded_radius_km',
+  'dispatch.radius_km', 'dispatch.expanded_radius_km', 'dispatch.daily_visit_capacity',
   'day.day_rate_paise', 'day.milestone_days', 'day.overtime_block_minutes',
   'fees.registration_fee_paise', 'rating.window_days', 'rating.min_ratings',
 ]);

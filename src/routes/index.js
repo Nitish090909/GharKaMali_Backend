@@ -290,6 +290,19 @@ router.get('/subscriptions/my', authenticate, authorize('customer'), subscriptio
 router.put('/subscriptions/:id/cancel', authenticate, authorize('customer'), subscriptionCtrl.cancelSubscription);
 router.post('/subscriptions/:id/select-dates', authenticate, authorize('customer'), subscriptionCtrl.selectDates);
 
+// ── MONTHLY PLAN RENEWAL + AUTOPAY ───────────────────────────────────────────
+// Wallet pays the renewal; a Razorpay UPI/card autopay mandate is the backup.
+const renewalCtrl = require('../controllers/renewal.controller');
+router.get('/subscriptions/:id/renewal', authenticate, authorize('customer'), renewalCtrl.getRenewal);
+router.patch('/subscriptions/:id/auto-renew', authenticate, authorize('customer'), renewalCtrl.setAutoRenew);
+router.post('/subscriptions/:id/renew-now', authenticate, authorize('customer'), renewalCtrl.renewNow);
+router.get('/customer/autopay', authenticate, authorize('customer'), renewalCtrl.getAutopay);
+router.post('/customer/autopay/setup', authenticate, authorize('customer'), renewalCtrl.setupAutopay);
+router.post('/customer/autopay/verify', authenticate, authorize('customer'), renewalCtrl.verifyAutopay);
+router.delete('/customer/autopay', authenticate, authorize('customer'), renewalCtrl.cancelAutopay);
+router.get('/admin/renewals', authenticate, authorize('admin'), renewalCtrl.adminList);
+router.post('/admin/renewals/run', authenticate, authorize('admin'), renewalCtrl.adminRun);
+
 // ── CAREERS ───────────────────────────────────────────────────────────────────
 const careersCtrl = require('../controllers/careers.controller');
 router.post('/careers/apply', validate([

@@ -3,9 +3,9 @@
 // power the customer app and website; subscribe creates the subscription with
 // the generated schedule frozen on it; the admin endpoints edit the matrix.
 // ─────────────────────────────────────────────────────────────────────────────
-const { Subscription, User, sequelize } = require('../models');
+const { Subscription, User, Payment, sequelize } = require('../models');
 const monthly = require('../services/monthlyPlans.service');
-const { nowIST, todayIST } = require('../utils/time');
+const { todayIST } = require('../utils/time');
 
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 
@@ -47,14 +47,37 @@ exports.quote = async (req, res) => {
 exports.subscribe = async (req, res) => {
   try {
     const {
-      plants, visits, weekdays, start_date, coupon_code,
+      plants, visits, weekdays, start_date, coupon_code, date_overrides,
       zone_id, geofence_id,
       service_address, service_latitude, service_longitude,
       flat_no, building, area, landmark, city, state, pincode,
       payment_method, auto_renew,
     } = req.body || {};
 
-    const q = await monthly.quote({ plants, visits, weekdays, start_date, coupon_code });
+    // Online checkout (Razorpay, optionally split with wallet) or straight from
+    // the wallet. Nothing else may activate a plan.
+    if (!['razorpay', 'wallet'].includes(payment_method)) {
+      return fail(res, 400, 'Choose online payment or wallet to pay for the plan');
+    }
+    const hasCoords = Number.isFinite(parseFloat(service_latitude)) && Number.isFinite(parseFloat(service_longitude));
+    if (!hasCoords && !(geofence_id || zone_id)) {
+      return fail(res, 400, 'Service address location is required to check gardener availability');
+    }
+
+    const q = await monthly.quote({
+      plants, visits, weekdays, start_date, coupon_code, date_overrides,
+      geofence_id, zone_id, service_latitude, service_longitude,
+    });
+    // Spec: no checkout until every generated visit is feasible.
+    if (!q.availability?.all_available) {
+      const blocked = (q.availability?.dates || []).filter((d) => !d.available);
+      return res.status(409).json({
+        success: false,
+        code: 'DATES_UNAVAILABLE',
+        message: `Gardeners aren't available on ${blocked.map((d) => d.date).join(', ')}. Pick one of the suggested dates or another weekday.`,
+        data: { availability: q.availability, quote: q },
+      });
+    }
     const pendingPayment = payment_method === 'razorpay';
     const plan = await monthly.ensureMatrixPlan();
 
@@ -69,7 +92,7 @@ exports.subscribe = async (req, res) => {
     } catch { /* address saving must never block checkout */ }
 
     const activeZoneId = geofence_id || zone_id || null;
-    const endDate = nowIST().add(30, 'days').format('YYYY-MM-DD');
+    const endDate = q.period_end;
 
     let subscription;
     try {
@@ -85,7 +108,7 @@ exports.subscribe = async (req, res) => {
             throw e;
           }
         }
-        return Subscription.create({
+        const created = await Subscription.create({
           customer_id: req.user.id,
           plan_id: plan.id,
           zone_id: activeZoneId,
@@ -119,6 +142,23 @@ exports.subscribe = async (req, res) => {
             total: q.total,
           },
         }, { transaction: t });
+
+        // Wallet checkout: the full amount leaves the wallet in this same
+        // transaction (throws 400 on insufficient balance → nothing is created).
+        if (!pendingPayment) {
+          const walletService = require('../services/wallet.service');
+          await walletService.debit(req.user.id, Math.round(q.total * 100), {
+            purposeType: 'subscription', purposeId: created.id,
+            note: `Monthly plan — ${q.plants} plants, ${q.visits} visits`, transaction: t,
+          });
+          await Payment.create({
+            user_id: req.user.id, subscription_id: created.id, geofence_id: activeZoneId,
+            amount: q.total, wallet_applied: q.total, type: 'subscription', status: 'success',
+            payment_method: 'wallet', transaction_id: `WALLET-SUB-${created.id}-${Date.now()}`,
+            payment_for: `Subscription ${created.id}`,
+          }, { transaction: t });
+        }
+        return created;
       });
     } catch (txErr) {
       if (txErr.httpStatus) return fail(res, txErr.httpStatus, txErr.message);
@@ -167,6 +207,7 @@ exports.getMatrixAdmin = async (req, res) => {
 exports.saveMatrixAdmin = async (req, res) => {
   try {
     const next = await monthly.saveMatrix(req.body || {});
+    try { await monthly.syncMatrixPlanCard(); } catch (e) { console.error('[monthlyPlans] card sync failed:', e.message); }
     res.json({ success: true, message: `Matrix saved (version ${next.version})`, data: next });
   } catch (err) { fail(res, err.status || 500, err.message); }
 };

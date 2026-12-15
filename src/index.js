@@ -166,6 +166,21 @@ sequelize.authenticate()
       }
     } catch (e) { console.error('[rebalance] one-time 14 Dec rebalance failed (continuing):', e.message); }
   })
+  .then(async () => {
+    // One-time (ruled 15 Dec 2026): remove the fixed monthly + annual plans —
+    // customers now build their own plan from the matrix — and publish the
+    // single "Monthly Plant Care" card. Guarded so it runs exactly once.
+    try {
+      const { SystemSetting } = require('./models');
+      const KEY = 'legacy_plans_retired_2026-12-15';
+      const [row, created] = await SystemSetting.findOrCreate({ where: { key: KEY }, defaults: { value: 'running' } });
+      if (created) {
+        const r = await require('./services/monthlyPlans.service').retireLegacyPlans();
+        await row.update({ value: JSON.stringify({ at: new Date().toISOString(), ...r }) });
+        console.log('[plans] legacy plans retired:', JSON.stringify(r));
+      }
+    } catch (e) { console.error('[plans] legacy plan retirement failed (continuing):', e.message); }
+  })
   .then(() => {
     require('./services/cron.service');
     server.listen(PORT, '0.0.0.0', () => {
