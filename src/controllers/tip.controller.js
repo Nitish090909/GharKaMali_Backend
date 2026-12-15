@@ -150,12 +150,16 @@ async function fulfillTip(tip, paymentId, actorId) {
   if (tip.status === 'successful') return tip; // duplicate callback — no-op
   await tip.update({ status: 'successful', gateway_payment_id: paymentId || tip.gateway_payment_id, verified_at: new Date() });
   await audit({ tip_id: tip.id, actor_id: actorId || null, action: 'payment_verified', from_status: 'pending', to_status: 'successful' });
+  // Decision 9: the tip goes onto the gardener's earnings ledger and is paid
+  // with the monthly statement. Best-effort — statement generation backfills.
+  try { await require('../services/gardenerTips.service').accrueTip(tip); }
+  catch (e) { console.error('[tips] ledger accrual failed:', e.message); }
   // Tell the gardener (informational only — never determines payment status).
   try {
     const g = await User.findByPk(tip.gardener_id);
     if (g?.fcm_token) {
       const { notify } = require('../services/push.service');
-      await notify.custom(g.fcm_token, 'You received a tip! 🎉', `A customer tipped you ₹${(tip.amount_paise / 100).toLocaleString('en-IN')}. See My Tips for details.`);
+      await notify.custom(g.fcm_token, 'You received a tip! 🎉', `A customer tipped you ₹${(tip.amount_paise / 100).toLocaleString('en-IN')}. It will be paid with your monthly statement.`);
     }
   } catch (e) { console.error('[tips] gardener push failed:', e.message); }
   return tip;
@@ -257,6 +261,7 @@ exports.myTips = async (req, res) => {
       order: [['verified_at', 'DESC']],
       limit, offset: (page - 1) * limit,
     });
+    const onStatement = await require('../services/gardenerTips.service').statementInfo(rows.map((t) => t.id));
     res.json({
       success: true,
       data: {
@@ -265,6 +270,10 @@ exports.myTips = async (req, res) => {
           verified_at: t.verified_at, booking_number: t.booking?.booking_number,
           payout_status: t.payout ? t.payout.status : 'pending',
           payout_reference: t.payout?.status === 'paid' ? t.payout.payout_reference : null,
+          // Decision 9: the monthly statement the tip is paid with.
+          statement_period: onStatement[t.id]?.period || null,
+          statement_id: onStatement[t.id]?.statement_id || null,
+          statement_status: onStatement[t.id]?.statement_status || null,
         })),
         total: count, page, pages: Math.max(1, Math.ceil(count / limit)),
       },
@@ -336,7 +345,14 @@ exports.adminListTips = async (req, res) => {
       where, include, order: [['created_at', 'DESC']],
       limit: Math.min(100, parseInt(limit)), offset: (parseInt(page) - 1) * parseInt(limit), distinct: true,
     });
-    res.json({ success: true, data: { items: rows, total: count, page: parseInt(page), pages: Math.max(1, Math.ceil(count / parseInt(limit))) } });
+    const onStatement = await require('../services/gardenerTips.service').statementInfo(rows.map((t) => t.id));
+    const items = rows.map((t) => ({
+      ...t.toJSON(),
+      statement_period: onStatement[t.id]?.period || null,
+      statement_id: onStatement[t.id]?.statement_id || null,
+      statement_status: onStatement[t.id]?.statement_status || null,
+    }));
+    res.json({ success: true, data: { items, total: count, page: parseInt(page), pages: Math.max(1, Math.ceil(count / parseInt(limit))) } });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 
@@ -356,21 +372,35 @@ exports.adminTipDetail = async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 
-// Reversal — preserves the original row; blocked once the tip is inside a PAID
-// payout (policy for that case is a finance decision, per the handoff doc).
+// Reversal / refund — preserves the original row. Decision 9b: allowed only
+// BEFORE the tip is paid out; once it is in a PAID payout or on a PAID
+// gardener statement it is refused. A refund before payout also reverses the
+// tip's earnings-ledger entry ('tip_reversal').
 exports.adminReverseTip = async (req, res) => {
   try {
     const tip = await Tip.findByPk(req.params.id, { include: [{ model: TipPayout, as: 'payout' }] });
     if (!tip) return res.status(404).json({ success: false, message: 'Tip not found' });
     if (tip.status !== 'successful') return res.status(400).json({ success: false, message: `Only successful tips can be reversed (this one is '${tip.status}')` });
     if (tip.payout && tip.payout.status === 'paid') {
-      return res.status(409).json({ success: false, message: 'Tip is part of a PAID payout — handle as a recovery with finance, not a reversal' });
+      return res.status(409).json({ success: false, code: 'TIP_ALREADY_PAID_OUT', message: 'This tip has already been paid out to the gardener — it can no longer be refunded' });
     }
     const reason = String(req.body?.reason || '').trim();
     if (!reason) return res.status(400).json({ success: false, message: 'A reason is required for a reversal' });
+    let ledger;
+    try {
+      ledger = await require('../services/gardenerTips.service').reverseForRefund(tip, req.user, reason);
+    } catch (e) {
+      if (e.status === 409) return res.status(409).json({ success: false, code: 'TIP_ALREADY_PAID_OUT', message: e.message });
+      throw e;
+    }
+    if (!ledger.ok) return res.status(ledger.code).json({ success: false, code: 'TIP_ALREADY_PAID_OUT', message: ledger.message });
     await tip.update({ status: 'refunded', payout_id: null });
     await audit({ tip_id: tip.id, actor_id: req.user.id, action: 'reversed', from_status: 'successful', to_status: 'refunded', reason });
-    res.json({ success: true, message: 'Tip reversed — totals recalculate from the ledger' });
+    res.json({
+      success: true,
+      message: ledger.reversed ? 'Tip reversed — removed from the gardener\'s statement' : 'Tip reversed — totals recalculate from the ledger',
+      data: { ledger_reversed: !!ledger.reversed, statement_id: ledger.statement_id || null },
+    });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 
@@ -387,12 +417,22 @@ exports.adminCreatePayout = async (req, res) => {
     }
     const result = await sequelize.transaction(async (t) => {
       const payout = await TipPayout.create({ gardener_id, status: 'draft', initiated_by: req.user.id }, { transaction: t });
+      // Decision 9: tips are paid with the monthly gardener statement. A tip
+      // already on the earnings ledger can't go into an ad-hoc batch too.
+      const onLedger = await sequelize.query(
+        "SELECT source_id FROM gardener_earnings WHERE entry_type = 'tip' AND source_type = 'tip' AND source_id IN (:ids)",
+        { replacements: { ids: tip_ids }, transaction: t, type: sequelize.QueryTypes.SELECT },
+      );
+      if (onLedger.length) {
+        throw Object.assign(new Error(`Tip(s) ${onLedger.map((r) => `#${r.source_id}`).join(', ')} are paid with the gardener's monthly statement — ad-hoc tip payouts are no longer used for them`), { httpStatus: 409 });
+      }
       const [, meta] = await sequelize.query(
         `UPDATE tips SET payout_id = :pid
          WHERE id IN (:ids) AND gardener_id = :gid AND status = 'successful' AND payout_id IS NULL`,
         { replacements: { pid: payout.id, ids: tip_ids, gid: gardener_id }, transaction: t },
       );
-      const claimed = Number(meta?.affectedRows ?? meta) || 0;
+      // sqlite returns the statement object; mysql2 an OkPacket (affectedRows).
+      const claimed = Number(meta?.affectedRows ?? meta?.changes ?? meta) || 0;
       if (claimed !== tip_ids.length) {
         throw Object.assign(new Error('One or more tips are not eligible (already allocated, not successful, or not this gardener\'s)'), { httpStatus: 409 });
       }
