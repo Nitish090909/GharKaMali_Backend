@@ -5,9 +5,34 @@ const { User, GardenerProfile, ServiceZone, ServicePlan, Booking, Subscription, 
 const { sendWhatsApp, templates } = require('../services/otp.service');
 const { dateRangeWhere } = require('../utils/dateRange');
 
+// Role-aware payloads: money figures (revenue, sales, amounts, earnings) are
+// only for roles with payments:view (Super Admin, business, accounts by
+// default). Everyone else gets the operational counts only.
+const MONEY_KEY = /revenue|sales|spent|spend|amount|earning|paise|price|gst|ltv|aov/i;
+function stripMoney(node, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 8) return node;
+  if (Array.isArray(node)) return node.map((n) => stripMoney(n, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (MONEY_KEY.test(k)) continue;
+    out[k] = v && typeof v === 'object' && !(v instanceof Date) ? stripMoney(v, depth + 1) : v;
+  }
+  return out;
+}
+async function moneyFor(user, data) {
+  const rbac = require('../services/rbac.service');
+  if (await rbac.userCan(user, 'payments', 'view')) return data;
+  return stripMoney(JSON.parse(JSON.stringify(data)));
+}
+exports._stripMoney = stripMoney;
+
 // ── DASHBOARD ──────────────────────────────────────────────────────────────────
 exports.getDashboard = async (req, res) => {
   try {
+    // Supervisors see their own team's bookings only (counts + recent list).
+    const scope = require('../services/scope.service');
+    const sc = await scope.supervisorScope(req);
+    const bw = (w) => (sc ? { ...w, [Op.and]: [scope.bookingWhere(sc)] } : w);
     const [
       totalCustomers, totalGardeners, totalSupervisors,
       activeSubscriptions, pendingGardeners,
@@ -19,14 +44,16 @@ exports.getDashboard = async (req, res) => {
       User.count({ where: { role: 'supervisor', is_active: true } }),
       Subscription.count({ where: { status: 'active' } }),
       User.count({ where: { role: 'gardener', is_approved: false } }),
-      Booking.count({ where: { scheduled_date: new Date().toISOString().split('T')[0] } }),
-      Booking.count({ where: { status: 'completed', completed_at: { [Op.gte]: new Date(new Date().setHours(0, 0, 0, 0)) } } }),
-      Booking.count({ where: { status: { [Op.in]: ['pending', 'assigned'] } } }),
+      Booking.count({ where: bw({ scheduled_date: new Date().toISOString().split('T')[0] }) }),
+      Booking.count({ where: bw({ status: 'completed', completed_at: { [Op.gte]: new Date(new Date().setHours(0, 0, 0, 0)) } }) }),
+      Booking.count({ where: bw({ status: { [Op.in]: ['pending', 'assigned'] } }) }),
       Booking.sum('total_amount', { where: { status: 'completed' } }),
       // Offline sales: PAID manual invoices that are NOT also a booking or
       // subscription (those are already counted in their own revenue figures).
-      ManualInvoice.sum('total_amount', { where: { payment_status: 'paid', outcome: 'invoice_only' } }),
+      // Voided invoices keep their number but never count.
+      ManualInvoice.sum('total_amount', { where: { payment_status: 'paid', outcome: 'invoice_only', [Op.or]: [{ is_void: false }, { is_void: null }] } }),
       Booking.findAll({
+        where: bw({}),
         limit: 5,
         order: [['created_at', 'DESC']],
         include: [
@@ -36,12 +63,12 @@ exports.getDashboard = async (req, res) => {
       })
     ]);
 
-    res.json({
-      success: true, data: {
-        stats: { totalCustomers, totalGardeners, totalSupervisors, activeSubscriptions, pendingGardeners, todayBookings, completedToday, pendingBookings, totalRevenue: totalRevenue || 0, manualSales: manualSales || 0 },
-        recentBookings
-      }
-    });
+    const data = {
+      stats: { totalCustomers, totalGardeners, totalSupervisors, activeSubscriptions, pendingGardeners, todayBookings, completedToday, pendingBookings, totalRevenue: totalRevenue || 0, manualSales: manualSales || 0 },
+      recentBookings,
+    };
+    if (sc) data.stats.totalGardeners = sc.gardenerIds.length;
+    res.json({ success: true, data: await moneyFor(req.user, data) });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -273,7 +300,7 @@ exports.getAnalytics = async (req, res) => {
       // created a booking/subscription are already inside those figures. Manual
       // invoices carry no zone, so a zone-filtered view shows them as 0.
       `  (SELECT COALESCE(SUM(total_amount), 0) FROM manual_invoices`,
-      `    WHERE payment_status = 'paid' AND outcome = 'invoice_only' AND created_at >= :since ${gfId ? 'AND 1 = 0' : ''}) as manual_revenue`,
+      `    WHERE payment_status = 'paid' AND outcome = 'invoice_only' AND (is_void = 0 OR is_void IS NULL) AND created_at >= :since ${gfId ? 'AND 1 = 0' : ''}) as manual_revenue`,
     ].filter(Boolean).join('\n'), { replacements: rp, type: db.QueryTypes.SELECT });
 
     // Offline/manual invoice sales detail (paid, standalone) for the analytics page.
@@ -285,7 +312,7 @@ exports.getAnalytics = async (req, res) => {
              SUM(CASE WHEN invoice_type = 'makeover' THEN total_amount ELSE 0 END) as makeover_revenue,
              SUM(CASE WHEN invoice_type IN ('ondemand','plan') THEN total_amount ELSE 0 END) as service_revenue
       FROM manual_invoices
-      WHERE payment_status = 'paid' AND outcome = 'invoice_only' AND created_at >= :since
+      WHERE payment_status = 'paid' AND outcome = 'invoice_only' AND (is_void = 0 OR is_void IS NULL) AND created_at >= :since
     `, { replacements: rp, type: db.QueryTypes.SELECT });
 
     // 8. Customer-wise sales — one row per customer (phone is unique per
@@ -346,7 +373,7 @@ exports.getAnalytics = async (req, res) => {
 
     res.json({
       success: true,
-      data: {
+      data: await moneyFor(req.user, {
         revenueByDay,
         bookingsByDay,
         bookingsByZone,
@@ -373,7 +400,7 @@ exports.getAnalytics = async (req, res) => {
         activeGardeners: activeGardeners[0]?.count || 0,
         activeSubscriptions: activeSubscriptions[0]?.count || 0,
         selectedCity: cityFilter || null,
-      }
+      }),
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -452,6 +479,9 @@ exports.getGardeners = async (req, res) => {
     else if (status === 'inactive') where.is_active = false;
     if (city) where.city = city;
     if (search) where[Op.or] = [{ name: { [Op.like]: `%${search}%` } }, { phone: { [Op.like]: `%${search}%` } }];
+    // Supervisors: their own team only.
+    const sc = await require('../services/scope.service').supervisorScope(req);
+    if (sc) where.id = { [Op.in]: sc.gardenerIds.length ? sc.gardenerIds : [0] };
 
     const { count, rows } = await User.findAndCountAll({
       where,
@@ -563,7 +593,7 @@ exports.createSupervisor = async (req, res) => {
 
     if (!name || !name.trim()) return res.status(400).json({ success: false, message: 'Name is required' });
     if (!phone || !/^\d{10}$/.test(phone)) return res.status(400).json({ success: false, message: 'Phone must be exactly 10 digits' });
-    if (!password || password.length < 6) return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    if (!password || password.length < 8) return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, message: 'Invalid email format' });
     if (pincode && !/^\d{6}$/.test(pincode)) return res.status(400).json({ success: false, message: 'Pincode must be 6 digits' });
 
@@ -596,7 +626,7 @@ exports.updateSupervisor = async (req, res) => {
     if (!user || user.role !== 'supervisor') return res.status(404).json({ success: false, message: 'Supervisor not found' });
 
     if (phone && !/^\d{10}$/.test(phone)) return res.status(400).json({ success: false, message: 'Phone must be exactly 10 digits' });
-    if (password && password.length < 6) return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    if (password && password.length < 8) return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, message: 'Invalid email format' });
     if (pincode && !/^\d{6}$/.test(pincode)) return res.status(400).json({ success: false, message: 'Pincode must be 6 digits' });
 
@@ -619,7 +649,11 @@ exports.updateSupervisor = async (req, res) => {
     if (pincode !== undefined) updates.pincode = pincode || null;
     if (geofence_id !== undefined) updates.geofence_id = geofence_id || null;
     if (service_zone_id !== undefined) updates.service_zone_id = service_zone_id || null;
-    if (password) updates.password = await bcrypt.hash(password, 10);
+    if (password) {
+      updates.password = await bcrypt.hash(password, 10);
+      updates.password_changed_at = new Date();
+      updates.token_version = (user.token_version || 0) + 1; // admin reset revokes old sessions
+    }
     await user.update(updates);
 
     if (Array.isArray(gardener_ids)) {
@@ -668,10 +702,12 @@ exports.deleteSupervisor = async (req, res) => {
   try {
     const user = await User.findByPk(req.params.id);
     if (!user || user.role !== 'supervisor') return res.status(404).json({ success: false, message: 'Supervisor not found' });
-    // Detach team
-    await GardenerProfile.update({ supervisor_id: null }, { where: { supervisor_id: user.id } });
-    await user.destroy();
-    res.json({ success: true, message: 'Supervisor deleted' });
+    // Deactivate instead of hard-deleting: keeps the audit trail, booking logs,
+    // complaint assignments etc. pointing at a real user. Sessions are revoked
+    // (token_version bump) and the team is detached so it can be reassigned.
+    const detached = await GardenerProfile.update({ supervisor_id: null }, { where: { supervisor_id: user.id } });
+    await user.update({ is_active: false, token_version: (user.token_version || 0) + 1 });
+    res.json({ success: true, message: 'Supervisor deactivated', data: { id: user.id, is_active: false, detached_gardeners: detached[0] || 0 } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -904,6 +940,10 @@ exports.getAllBookings = async (req, res) => {
         { '$gardener.name$': { [Op.like]: `%${search}%` } }
       ];
     }
+    // Supervisors: team gardeners' bookings + unassigned bookings in their zones.
+    const scope = require('../services/scope.service');
+    const sc = await scope.supervisorScope(req);
+    if (sc) where[Op.and] = [scope.bookingWhere(sc)];
 
     const { count, rows } = await Booking.findAndCountAll({
       where,

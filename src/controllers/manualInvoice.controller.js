@@ -628,6 +628,9 @@ exports.listManualInvoices = async (req, res) => {
   try {
     const { page = 1, limit = 20, search, from_date, to_date } = req.query;
     const where = {};
+    // ?void=exclude hides voided invoices, ?void=only lists just them (default: all, each row has is_void).
+    if (req.query.void === 'exclude') where.is_void = { [Op.not]: true };
+    else if (req.query.void === 'only') where.is_void = true;
     // Period filter — SERVER-SIDE so it spans every page, not just the 20
     // loaded rows. Filters on the admin-chosen invoice_date, falling back to
     // the creation date for invoices made before that field existed.
@@ -787,6 +790,25 @@ exports.deleteManualInvoice = async (req, res) => {
       success: true,
       message: `Invoice deleted${kept.length ? ` (linked ${kept.join(' and ')} kept)` : ''}`,
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── VOID ─────────────────────────────────────────────────────────────────────
+// The route-level replacement for DELETE: an issued GST invoice is never
+// destroyed. It keeps its GKM/OFF number (no gaps, no reuse), is flagged void
+// with a mandatory reason, and drops out of revenue/sales totals. The PDF can
+// still be downloaded for the record. A linked booking/subscription is untouched.
+exports.voidManualInvoice = async (req, res) => {
+  try {
+    const reason = String((req.body && req.body.reason) || req.query.reason || '').trim();
+    if (reason.length < 3) return res.status(400).json({ success: false, message: 'A reason (at least 3 characters) is required to void an invoice' });
+    const m = await ManualInvoice.findByPk(req.params.id);
+    if (!m) return res.status(404).json({ success: false, message: 'Invoice not found' });
+    if (m.is_void) return res.status(409).json({ success: false, message: 'Invoice is already void' });
+    await m.update({ is_void: true, void_reason: reason.slice(0, 500), voided_at: new Date(), voided_by: req.user.id });
+    res.json({ success: true, message: 'Invoice voided — its number is kept and it no longer counts in totals', data: m });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
