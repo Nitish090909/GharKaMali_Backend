@@ -223,11 +223,12 @@ const GardenerEarning = sequelize.define('GardenerEarning', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
   period: { type: DataTypes.STRING(7), allowNull: false },     // IST month 'YYYY-MM' it accrues to
-  entry_type: {
-    type: DataTypes.ENUM('job_share', 'compost_commission', 'day_pay', 'partial_day', 'overtime',
-      'milestone_bonus', 'referral_m1', 'referral_m6', 'salary', 'rating_deduction', 'adjustment'),
-    allowNull: false
-  },
+  // job_share | compost_commission | partner_commission | no_show_share |
+  // day_pay | partial_day | milestone_bonus | salary | overtime | petrol |
+  // referral_m1 | referral_m6 | rating_deduction | refund_reversal |
+  // compost_reversal | adjustment | carry_forward | tds
+  // (VARCHAR, not ENUM, so new pay lines never need an enum migration.)
+  entry_type: { type: DataTypes.STRING(30), allowNull: false },
   amount_paise: { type: DataTypes.INTEGER, allowNull: false },
   source_type: { type: DataTypes.STRING(20) },                 // booking | attendance | referral | statement | period
   source_id: { type: DataTypes.INTEGER },
@@ -261,6 +262,14 @@ const GardenerStatement = sequelize.define('GardenerStatement', {
   // Policy 8.1 outcome of this month's rating check: none | warning | deduction.
   rating_action: { type: DataTypes.STRING(12) },
   breakdown: { type: DataTypes.JSON },                         // totals per entry_type + counts
+  // Policy 9.2 ordered payout lines: [{ group, type, label, count, amount_paise }]
+  // base → commissions → overtime → petrol → referral → penalties/reversals → TDS.
+  lines: { type: DataTypes.JSON },
+  tds_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },        // positive number
+  carried_in_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 }, // negative balance brought in (positive number)
+  // 9.4: a negative balance is not paid as a negative net — net is 0 and this
+  // amount is recovered on the next statement (a carry_forward ledger entry).
+  carry_forward_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   status: { type: DataTypes.ENUM('issued', 'paid'), allowNull: false, defaultValue: 'issued' },
   issued_at: { type: DataTypes.DATE },
   paid_at: { type: DataTypes.DATE },
@@ -370,9 +379,13 @@ const GardenerReferral = sequelize.define('GardenerReferral', {
   referrer_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
   referred_id: { type: DataTypes.INTEGER, allowNull: false, unique: true, references: { model: 'users', key: 'id' } },
   referred_joined_at: { type: DataTypes.DATEONLY, allowNull: false },
-  status: { type: DataTypes.ENUM('active', 'completed', 'cancelled'), allowNull: false, defaultValue: 'active' },
+  // held = a fraud check (7.6) failed; ops reviews, nothing accrues meanwhile.
+  status: { type: DataTypes.ENUM('active', 'held', 'completed', 'cancelled'), allowNull: false, defaultValue: 'active' },
   m1_paid_at: { type: DataTypes.DATE },
   m6_paid_at: { type: DataTypes.DATE },
+  first_job_date: { type: DataTypes.DATEONLY },                // 7.4: the 30 days run from here
+  successful_months: { type: DataTypes.JSON },                 // 7.3 months met: ['YYYY-MM', ...]
+  hold_reason: { type: DataTypes.STRING(255) },
   notes: { type: DataTypes.STRING(255) },
   created_by: { type: DataTypes.INTEGER }
 }, { tableName: 'gardener_referrals', underscored: true });
@@ -1856,7 +1869,11 @@ RatingAppeal.belongsTo(GardenerStatement, { foreignKey: 'statement_id', as: 'sta
 RatingWarning.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
 ModelSwitchRequest.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
 
+// Gardener pay: day outcomes, overtime/petrol claims, pay events, misconduct.
+const gardenerPayModels = require('./gardenerPay.models')(sequelize, DataTypes, { User, Booking });
+
 module.exports = {
+  ...gardenerPayModels,
   ModelSwitchRequest,
   RatingWarning,
   RatingAppeal,
