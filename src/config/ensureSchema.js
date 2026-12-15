@@ -130,6 +130,12 @@ const STATEMENTS = [
   'ALTER TABLE gardener_profiles ADD COLUMN tnc_accepted_at DATETIME NULL',
   "ALTER TABLE gardener_profiles ADD COLUMN fee_status ENUM('unpaid','partial','paid','waived') NOT NULL DEFAULT 'unpaid'",
   'ALTER TABLE gardener_profiles ADD COLUMN fee_paid_paise INT NOT NULL DEFAULT 0',
+  // Monthly 3-step matrix booking: recurring weekdays + generated schedule
+  // frozen on the subscription, plus the matrix-cell snapshot.
+  'ALTER TABLE subscriptions ADD COLUMN preferred_weekdays JSON NULL',
+  'ALTER TABLE subscriptions ADD COLUMN planned_dates JSON NULL',
+  'ALTER TABLE subscriptions ADD COLUMN weekend_surcharge DECIMAL(10,2) NOT NULL DEFAULT 0',
+  'ALTER TABLE subscriptions ADD COLUMN plan_snapshot JSON NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

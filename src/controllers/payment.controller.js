@@ -135,7 +135,13 @@ async function entityAmount(type, id) {
 // Mark a single entity paid/active.
 async function fulfillEntity(type, id) {
   if (type === 'booking') await Booking.update({ payment_status: 'paid' }, { where: { id } });
-  else if (type === 'subscription') await Subscription.update({ status: 'active' }, { where: { id } });
+  else if (type === 'subscription') {
+    await Subscription.update({ status: 'active' }, { where: { id } });
+    // Matrix subscriptions carry their generated first-month dates — create
+    // the visit bookings now that the money is real (idempotent, best-effort).
+    try { await require('../services/monthlyPlans.service').scheduleSubscriptionVisits(id); }
+    catch (e) { console.error('[monthlyPlans] visit scheduling at fulfilment failed:', e.message); }
+  }
   else if (type === 'order') await Order.update({ payment_status: 'paid', status: 'processing' }, { where: { id } });
 
   // Mint the GST invoice number NOW that the money is real. Online entities are

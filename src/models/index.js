@@ -177,7 +177,15 @@ const Subscription = sequelize.define('Subscription', {
   payment_id: { type: DataTypes.STRING(100) },
   // Coupon applied at purchase. amount_paid is stored POST-discount.
   coupon_code: { type: DataTypes.STRING(40) },
-  discount_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 }
+  discount_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  // Monthly 3-step matrix flow (Oct 2026 spec): recurring weekday preferences,
+  // the generated first-month dates (bookings are created from these when the
+  // payment activates the subscription), the weekend surcharge collected, and
+  // a frozen snapshot of the matrix cell the customer bought.
+  preferred_weekdays: { type: DataTypes.JSON },
+  planned_dates: { type: DataTypes.JSON },
+  weekend_surcharge: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
+  plan_snapshot: { type: DataTypes.JSON }
 }, { tableName: 'subscriptions' });
 
 // ─── BOOKING / JOB ────────────────────────────────────────────────────────────

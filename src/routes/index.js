@@ -271,6 +271,14 @@ router.get('/bookings/gardener/jobs', authenticate, authorize('gardener'), booki
 router.post('/bookings/location', authenticate, authorize('gardener'),  validate(V.booking.updateLocation), bookingCtrl.updateLocation);
 router.get('/bookings/track/:booking_id', authenticate, authorize('customer'), bookingCtrl.getGardenerLocation);
 
+// ── MONTHLY 3-STEP MATRIX BOOKING (Oct 2026 spec) ────────────────────────────
+const monthlyPlanCtrl = require('../controllers/monthlyPlan.controller');
+router.get('/monthly-plans/options', monthlyPlanCtrl.getOptions);   // public: tiers + eligibility + surcharge
+router.post('/monthly-plans/quote', monthlyPlanCtrl.quote);         // public: server-side price + schedule
+router.post('/monthly-plans/subscribe', authenticate, authorize('customer'), requireOperational, monthlyPlanCtrl.subscribe);
+router.get('/admin/pricing/monthly-matrix', authenticate, authorize('admin'), monthlyPlanCtrl.getMatrixAdmin);
+router.put('/admin/pricing/monthly-matrix', authenticate, authorize('admin'), monthlyPlanCtrl.saveMatrixAdmin);
+
 // ── SUBSCRIPTIONS ─────────────────────────────────────────────────────────────
 router.get('/plans', subscriptionCtrl.getPlans);
 router.post('/subscriptions', authenticate, authorize('customer'), requireOperational, validate(V.subscription.create), subscriptionCtrl.subscribe);
