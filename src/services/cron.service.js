@@ -245,12 +245,22 @@ cron.schedule('* * * * *', async () => {
 });
 
 // ── Gardener earnings & payout cycle (Policy v1.1) — all IST-anchored ────────
-// Nightly sweep: (re)accrue today's day-based attendance pay (idempotent).
+// Nightly sweep: (re)evaluate yesterday's + today's day-based days — successful
+// / partial day lines, milestone, overtime claims, missing check-outs (idempotent).
 cron.schedule('30 21 * * *', async () => {
   try {
     const n = await require('./gardenerEarnings.service').sweepAttendance();
     console.log(`[CRON] Attendance earnings sweep: ${n} row(s) checked`);
   } catch (err) { console.error('[CRON] Attendance sweep error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// Daily: overtime claims past the 2-working-day review window → ops alert
+// (policy 4.3.6; still unpaid until approved).
+cron.schedule('30 10 * * *', async () => {
+  try {
+    const r = await require('./gardenerClaims.service').escalateOverdueOvertime();
+    if (r.escalated) console.log(`[CRON] Overtime claims overdue: ${r.escalated}`);
+  } catch (err) { console.error('[CRON] Overtime escalation error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
 
 // Daily: referral month-1 / month-6 bonuses that have come due.

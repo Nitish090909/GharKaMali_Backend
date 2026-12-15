@@ -158,6 +158,21 @@ const STATEMENTS = [
   // (rating_warnings / rating_appeals tables are created by sync().)
   'ALTER TABLE bookings ADD COLUMN rating_excluded TINYINT(1) NOT NULL DEFAULT 0',
   'ALTER TABLE gardener_statements ADD COLUMN rating_action VARCHAR(12) NULL',
+
+  // Gardener pay (policy v1.1 §4/§7/§9): ledger entry types become VARCHAR so
+  // new pay lines (petrol, overtime approvals, reversals, TDS, carry-forward…)
+  // need no enum migration; existing values are preserved by MODIFY.
+  'ALTER TABLE gardener_earnings MODIFY COLUMN entry_type VARCHAR(30) NOT NULL',
+  // 9.2 ordered payout lines, TDS line, 9.4 negative-balance carry-forward.
+  'ALTER TABLE gardener_statements ADD COLUMN lines JSON NULL',
+  'ALTER TABLE gardener_statements ADD COLUMN tds_paise INT NOT NULL DEFAULT 0',
+  'ALTER TABLE gardener_statements ADD COLUMN carried_in_paise INT NOT NULL DEFAULT 0',
+  'ALTER TABLE gardener_statements ADD COLUMN carry_forward_paise INT NOT NULL DEFAULT 0',
+  // Referrals 7.3–7.6: first-job anchor, successful months, fraud hold.
+  "ALTER TABLE gardener_referrals MODIFY COLUMN status ENUM('active','held','completed','cancelled') NOT NULL DEFAULT 'active'",
+  'ALTER TABLE gardener_referrals ADD COLUMN first_job_date DATE NULL',
+  'ALTER TABLE gardener_referrals ADD COLUMN successful_months JSON NULL',
+  'ALTER TABLE gardener_referrals ADD COLUMN hold_reason VARCHAR(255) NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

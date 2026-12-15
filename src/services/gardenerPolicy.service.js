@@ -20,6 +20,13 @@ const DEFAULT_POLICY = {
     compost_rate_pct: 10,
     petrol: 'provided_or_reimbursed',
     exit_notice_days: 30,
+    // 4.1.5 part-month salary = salary × payable days ÷ days in month.
+    // Payable day = present, or a weekly off, or a company holiday (blocked
+    // date) — and approved leave only when approved_leave_paid = 1 (the policy
+    // leaves leave to law; off by default until HR/CA decides).
+    weekly_offs: 'sun',               // comma list of mon..sun, or 'none'
+    holidays_paid: 1,
+    approved_leave_paid: 0,
   },
   commission: {
     job_share_pct: 35,                // of booking cost per successful job
@@ -34,7 +41,8 @@ const DEFAULT_POLICY = {
     milestone_payout_paise: 500000,   // flat Rs 5,000
     overtime_rate_paise_per_hour: 12000, // Rs 120/h after shift end
     overtime_block_minutes: 30,       // completed 30-minute blocks
-    partial_rate_paise_per_hour: 25000,  // Rs 250/h for early leave
+    overtime_review_working_days: 2,  // unapproved overtime reviewed within 2 working days
+    partial_rate_paise_per_hour: 25000,  // Rs 250 per completed hour (not a successful day)
     partial_cap_paise: 100000,        // max Rs 1,000
     shift_start: '09:00',
     shift_end: '18:00',
@@ -53,7 +61,16 @@ const DEFAULT_POLICY = {
     kit_issue_days: 15,               // refundable if kit not issued in 15 days
     referral_month1_paise: 100000,    // Rs 1,000 after 1 month
     referral_month6_paise: 150000,    // Rs 1,500 after 6 successful months
-    referral_window_months: 9,
+    referral_window_months: 9,        // 6 successful months within 9 months of joining
+    referral_m1_days: 30,             // "1 month" = 30 days from the first job (7.4)
+    referral_m6_months: 6,
+    referral_exit_lookback_months: 12, // no referral of someone who exited within 12 months (7.6)
+  },
+  // Petrol reimbursement (A 4.1.2, C 4.3.7; B none). With a per-km rate set,
+  // a claim's amount is km × rate; otherwise the gardener states the amount.
+  petrol: {
+    rate_per_km_paise: 0,
+    max_claim_paise: 0,               // 0 = no per-claim cap
   },
   // Wave dispatch (ruling 15 Dec 2026: waves win over one-at-a-time):
   // wave 1 = top `wave_size` ranked gardeners, wave 2 = next `wave_size`,
@@ -89,8 +106,8 @@ const DEFAULT_POLICY = {
   attendance: {
     checkin_flag_distance_m: 200,
   },
-  monthly: {                           // "successful month" activity levels (7.3)
-    paid_days_a: 22,
+  monthly: {                           // "successful month" activity levels (7.3), referrals only
+    paid_days_a: 22,                   // (salary itself is pro-rated by payable days, 4.1.5)
     successful_jobs_b: 20,
     successful_days_c: 4,
   },
@@ -98,6 +115,12 @@ const DEFAULT_POLICY = {
     claims_close_day: 2,
     statement_day: 4,
     payment_day: 7,
+    // 9.3 TDS — the CA sets category and rate, so both default to 0 (off).
+    // tds_salary_pct applies to Model A statements (salary, s.392), and
+    // tds_other_pct to B/C (other payments, s.393). Base: the statement's
+    // pay after penalties/reversals, excluding petrol reimbursement.
+    tds_salary_pct: 0,
+    tds_other_pct: 0,
   },
   switching: {
     min_gap_months: 3,
@@ -158,6 +181,10 @@ function validate(cfg, base = DEFAULT_POLICY, path = []) {
     }
     if (cfg.salaried.salary_max_paise < cfg.salaried.salary_min_paise) {
       errors.push('salaried.salary_max_paise must be at least salary_min_paise');
+    }
+    const offs = String(cfg.salaried.weekly_offs || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+    if (!(offs.length === 1 && offs[0] === 'none') && !offs.every((d) => ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].includes(d))) {
+      errors.push("salaried.weekly_offs must be a comma list of mon..sun, or 'none'");
     }
   }
   return errors;

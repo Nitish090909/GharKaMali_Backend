@@ -236,23 +236,11 @@ exports.gardenerRegister = async (req, res) => {
     const user = await User.create({ name, phone, email, role: 'gardener', is_active: true, is_approved: false, referral_code: referralCode });
     const profile = await GardenerProfile.create({ user_id: user.id, experience_years: experience_years || 0, bio: bio || '' });
 
-    // Referral capture (policy v1.1 §referrals): an existing gardener's code
-    // links the two so the month-1/month-6 bonuses accrue automatically.
-    if (req.body.referral_code && String(req.body.referral_code).trim()) {
-      try {
-        const referrer = await User.findOne({
-          where: { referral_code: String(req.body.referral_code).trim().toUpperCase(), role: 'gardener' }
-        });
-        if (referrer && referrer.id !== user.id) {
-          const { GardenerReferral } = require('../models');
-          await user.update({ referred_by: referrer.id });
-          await GardenerReferral.create({
-            referrer_id: referrer.id, referred_id: user.id,
-            referred_joined_at: new Date().toISOString().slice(0, 10)
-          });
-        }
-      } catch (e) { console.error('[referral] capture at registration failed:', e.message); }
-    }
+    // Referral capture (policy v1.1 §7): an ACTIVE gardener's code, entered
+    // before the fee is paid, links the two so the ₹1,000 / ₹1,500 milestones
+    // accrue automatically. Fraud checks (7.6) may hold it for ops.
+    const referral = await require('../services/gardenerReferrals.service')
+      .captureAtRegistration(user, req.body.referral_code);
 
     // Suggest service geofences (will be verified/active after admin approval)
     if (service_zone_ids) {
@@ -269,7 +257,7 @@ exports.gardenerRegister = async (req, res) => {
       if (req.files.id_proof) await profile.update({ id_proof_image: require('../services/privateFiles.service').refFor('id-proofs', req.files.id_proof[0].filename) });
     }
 
-    res.status(201).json({ success: true, message: 'Registration submitted. Awaiting admin approval.', data: { user_id: user.id, suggested_zones: service_zone_ids } });
+    res.status(201).json({ success: true, message: 'Registration submitted. Awaiting admin approval.', data: { user_id: user.id, suggested_zones: service_zone_ids, referral_applied: referral.applied, referral_message: referral.reason || null } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

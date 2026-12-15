@@ -2083,13 +2083,33 @@ router.get('/admin/rating-appeals/:id', authenticate, authorize('admin'), rating
 router.post('/admin/rating-appeals/:id/decide', authenticate, authorize('admin'), ratingAppealCtrl.decide);
 router.get('/admin/rating-warnings', authenticate, authorize('admin'), ratingAppealCtrl.adminWarnings);
 router.get('/admin/payouts/statements', authenticate, authorize('admin'), payoutCtrl.listStatements);
+router.get('/admin/payouts/statements/:id', authenticate, authorize('admin'), payoutCtrl.statementDetail);
 router.post('/admin/payouts/generate', authenticate, authorize('admin'), payoutCtrl.generate);
 router.patch('/admin/payouts/statements/:id/pay', authenticate, authorize('admin'), payoutCtrl.markPaid);
 router.get('/admin/payouts/gardeners/:id/earnings', authenticate, authorize('admin'), payoutCtrl.gardenerEarnings);
 router.post('/admin/payouts/gardeners/:id/adjustment', authenticate, authorize('admin'), payoutCtrl.addAdjustment);
 router.get('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.listReferrals);
 router.post('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.createReferral);
+router.post('/admin/gardener-referrals/:id/hold', authenticate, authorize('admin'), payoutCtrl.resolveReferralHold);
 router.delete('/admin/gardener-referrals/:id', authenticate, authorize('admin'), payoutCtrl.cancelReferral);
+// Gardener pay claims & events (policy 4.3.6 overtime, petrol, 4.4 reversals,
+// partner sales, day-based day outcomes, misconduct).
+const { uploadPetrol } = require('../middleware/upload');
+router.get('/gardener/overtime-claims', authenticate, authorize('gardener'), payoutCtrl.myOvertime);
+router.get('/gardener/petrol-claims', authenticate, authorize('gardener'), payoutCtrl.myPetrol);
+router.post('/gardener/petrol-claims', authenticate, authorize('gardener'), uploadPetrol.single('receipt'), payoutCtrl.submitPetrol);
+router.get('/gardener/referrals', authenticate, authorize('gardener'), payoutCtrl.myReferrals);
+router.get('/admin/payouts/overtime', authenticate, authorize('admin'), payoutCtrl.listOvertime);
+router.post('/admin/payouts/overtime/:id/decide', authenticate, authorize('admin'), payoutCtrl.decideOvertime);
+router.get('/admin/payouts/petrol', authenticate, authorize('admin'), payoutCtrl.listPetrol);
+router.post('/admin/payouts/petrol/:id/decide', authenticate, authorize('admin'), payoutCtrl.decidePetrol);
+router.get('/admin/payouts/pay-events', authenticate, authorize('admin'), payoutCtrl.listPayEvents);
+router.post('/admin/payouts/pay-events', authenticate, authorize('admin'), payoutCtrl.recordPayEvent);
+router.get('/admin/payouts/day-outcomes', authenticate, authorize('admin'), payoutCtrl.listDayOutcomes);
+router.post('/admin/payouts/day-outcomes/:id/override', authenticate, authorize('admin'), payoutCtrl.overrideDay);
+router.get('/admin/gardener-misconduct', authenticate, authorize('admin'), payoutCtrl.listMisconduct);
+router.post('/admin/gardeners/:id/misconduct', authenticate, authorize('admin'), payoutCtrl.recordMisconduct);
+router.post('/admin/gardener-misconduct/:id/withdraw', authenticate, authorize('admin'), payoutCtrl.withdrawMisconduct);
 
 // ─── VISIT REPORT (checklist responses, full report, customer requests) ──────
 router.put('/gardener/visits/:bookingId/checklist', authenticate, authorize('gardener'), visitReportCtrl.saveChecklist);

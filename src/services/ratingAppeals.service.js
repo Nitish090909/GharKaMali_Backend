@@ -75,9 +75,10 @@ async function activeWarning(gardenerId, asOf = todayIST()) {
 }
 
 // ─── 8.1 Month-end assessment (called from statement generation) ─────────────
-// Decides the action for `period`; does NOT write anything. `gross` is the
-// month's positive earnings (the deduction base).
-async function assessMonth(gardenerId, period, gross, cfg) {
+// Decides the action for `period`; does NOT write anything. `basePaise` is the
+// deduction base (8.3 / 12f): the month's base pay + commissions + overtime
+// (net of refund/compost reversals) — never referral, petrol, tips or adjustments.
+async function assessMonth(gardenerId, period, basePaise, cfg) {
   const { avg, count } = await ratingWindow(gardenerId, cfg);
   const r = cfg.rating;
   const out = { avg, count, action: 'none', band: null, pct: 0, amount_paise: 0 };
@@ -91,10 +92,10 @@ async function assessMonth(gardenerId, period, gross, cfg) {
   const warning = prevBelow ? await activeWarning(gardenerId) : null;
 
   if (prevBelow && warning) {
-    if (gross > 0) {
+    if (basePaise > 0) {
       const pct = Math.min(out.band === 'low' ? r.deduct_low_pct : r.deduct_mid_pct, r.cap_pct || 100);
       out.pct = pct;
-      out.amount_paise = Math.round(gross * pct / 100);
+      out.amount_paise = Math.round(basePaise * pct / 100);
       out.action = out.amount_paise > 0 ? 'deduction' : 'none';
     }
     return out;
@@ -113,7 +114,7 @@ async function applyAssessment(gardenerId, period, statement, a, cfg) {
     const validUntil = moment(todayIST()).add(WARNING_VALID_DAYS, 'days').format('YYYY-MM-DD');
     const message = `Your rating over the last 90 days is ${avgTxt} (${a.count} reviews), below ${thr}. `
       + `This is a written warning, valid until ${moment(validUntil).format('D MMM YYYY')}. `
-      + `If next month's rating is still below ${thr}, ${a.band === 'low' ? cfg.rating.deduct_low_pct : cfg.rating.deduct_mid_pct}% of that month's earnings will be deducted. `
+      + `If next month's rating is still below ${thr}, ${a.band === 'low' ? cfg.rating.deduct_low_pct : cfg.rating.deduct_mid_pct}% of that month's base pay, commissions and overtime will be deducted. `
       + `${a.band === 'low' ? 'Ops will arrange retraining.' : 'Ops will arrange coaching.'} You can appeal any unfair rating within ${days} days of receiving it.`;
     try {
       await RatingWarning.create({
@@ -263,7 +264,12 @@ async function decide(appealId, reviewer, { decision, reason } = {}) {
       if (unpaid) {
         const breakdown = { ...(st.breakdown || {}) };
         breakdown.rating_appeal_refund = { total_paise: appeal.amount_paise, count: 1 };
+        const lines = Array.isArray(st.lines) ? [...st.lines] : [];
+        const at = lines.findIndex((l) => l.group === 'penalties_reversals' || l.group === 'statutory');
+        const line = { group: 'adjustment', group_label: 'Adjustments', type: 'rating_appeal_refund', label: 'Rating deduction refunded (appeal upheld)', count: 1, amount_paise: appeal.amount_paise };
+        if (at >= 0) lines.splice(at, 0, line); else lines.push(line);
         await st.update({
+          lines,
           deduction_paise: Math.max(0, st.deduction_paise - appeal.amount_paise),
           net_paise: st.net_paise + appeal.amount_paise,
           breakdown,
