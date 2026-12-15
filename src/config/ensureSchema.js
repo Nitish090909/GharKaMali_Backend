@@ -192,6 +192,62 @@ const STATEMENTS = [
   'ALTER TABLE gardener_referrals ADD COLUMN first_job_date DATE NULL',
   'ALTER TABLE gardener_referrals ADD COLUMN successful_months JSON NULL',
   'ALTER TABLE gardener_referrals ADD COLUMN hold_reason VARCHAR(255) NULL',
+  // Visit report hardening (16 Dec 2026). New tables (visit_reports,
+  // visit_report_audits, visit_checklist_versions, ops_tasks, asset_requests)
+  // are created by sync(); these extend existing tables.
+  // GPS quality on tracking points (spec §8).
+  'ALTER TABLE booking_tracking ADD COLUMN accuracy_m DECIMAL(8,2) NULL',
+  'ALTER TABLE booking_tracking ADD COLUMN speed_mps DECIMAL(8,2) NULL',
+  'ALTER TABLE booking_tracking ADD COLUMN is_mocked TINYINT(1) NULL',
+  'ALTER TABLE booking_tracking ADD COLUMN recorded_at DATETIME NULL',
+  // Photo metadata + admin hide (spec §7, §11).
+  'ALTER TABLE visit_photos ADD COLUMN caption VARCHAR(300) NULL',
+  'ALTER TABLE visit_photos ADD COLUMN uploader_role VARCHAR(20) NULL',
+  'ALTER TABLE visit_photos ADD COLUMN uploaded_by INT NULL',
+  'ALTER TABLE visit_photos ADD COLUMN capture_source VARCHAR(20) NULL',
+  'ALTER TABLE visit_photos ADD COLUMN accuracy_m DECIMAL(8,2) NULL',
+  'ALTER TABLE visit_photos ADD COLUMN hidden TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE visit_photos ADD COLUMN hidden_by INT NULL',
+  'ALTER TABLE visit_photos ADD COLUMN hidden_reason VARCHAR(300) NULL',
+  'ALTER TABLE visit_photos ADD COLUMN hidden_at DATETIME NULL',
+  // Material history fields (spec §5) + checklist link + due-soon reminders.
+  'ALTER TABLE visit_materials ADD COLUMN area_treated VARCHAR(255) NULL',
+  'ALTER TABLE visit_materials ADD COLUMN note TEXT NULL',
+  'ALTER TABLE visit_materials ADD COLUMN applied_at DATETIME NULL',
+  'ALTER TABLE visit_materials ADD COLUMN checklist_key VARCHAR(60) NULL',
+  'ALTER TABLE visit_materials ADD COLUMN reminder_sent_at DATETIME NULL',
+  'UPDATE visit_materials SET applied_at = created_at WHERE applied_at IS NULL',
+  'ALTER TABLE visit_checklist_responses ADD COLUMN reminder_sent_at DATETIME NULL',
+  // Customer request → lead / task conversion.
+  'ALTER TABLE customer_requests ADD COLUMN lead_id INT NULL',
+  'ALTER TABLE customer_requests ADD COLUMN task_id INT NULL',
+  'ALTER TABLE customer_requests ADD COLUMN converted_to VARCHAR(10) NULL',
+  'ALTER TABLE customer_requests ADD COLUMN converted_at DATETIME NULL',
+  'ALTER TABLE customer_requests ADD COLUMN converted_by INT NULL',
+  // Field attendance (policy 12d / 12h).
+  'ALTER TABLE attendance ADD COLUMN checkin_accuracy_m DECIMAL(8,2) NULL',
+  'ALTER TABLE attendance ADD COLUMN checkout_accuracy_m DECIMAL(8,2) NULL',
+  'ALTER TABLE attendance ADD COLUMN checkin_mocked TINYINT(1) NULL',
+  'ALTER TABLE attendance ADD COLUMN checkout_mocked TINYINT(1) NULL',
+  'ALTER TABLE attendance ADD COLUMN checkin_distance_m INT NULL',
+  'ALTER TABLE attendance ADD COLUMN late_minutes INT NULL',
+  'ALTER TABLE attendance ADD COLUMN flags JSON NULL',
+  'ALTER TABLE attendance ADD COLUMN needs_review TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE attendance ADD COLUMN original JSON NULL',
+  'ALTER TABLE attendance ADD COLUMN corrections JSON NULL',
+  'ALTER TABLE attendance ADD COLUMN corrected_by INT NULL',
+  'ALTER TABLE attendance ADD COLUMN corrected_at DATETIME NULL',
+  'ALTER TABLE attendance ADD COLUMN checkout_reminder_sent_at DATETIME NULL',
+  'ALTER TABLE attendance ADD COLUMN missing_checkout_reported_at DATETIME NULL',
+  // Tools & assets (spec §20): in_use status, hour meter, approvals, replacement.
+  "ALTER TABLE assets MODIFY COLUMN status ENUM('available','allocated','in_use','maintenance','damaged','lost','retired') NOT NULL DEFAULT 'available'",
+  'ALTER TABLE assets ADD COLUMN operating_hours DECIMAL(10,1) NULL',
+  'ALTER TABLE asset_allocations ADD COLUMN approved_by INT NULL',
+  'ALTER TABLE asset_allocations ADD COLUMN approved_at DATETIME NULL',
+  'ALTER TABLE asset_allocations ADD COLUMN replaced_by_allocation_id INT NULL',
+  "ALTER TABLE asset_events MODIFY COLUMN event ENUM('created','updated','issued','acknowledged','returned','transferred','damage_reported','lost_reported','maintenance','status_change','replaced') NOT NULL",
+  'ALTER TABLE asset_maintenance ADD COLUMN service_type VARCHAR(20) NULL',
+  'ALTER TABLE asset_maintenance ADD COLUMN operating_hours DECIMAL(10,1) NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

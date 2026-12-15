@@ -141,6 +141,7 @@ exports.approveGardener = async (req, res) => {
 exports.rejectGardener = async (req, res) => {
   try {
     if (!await assertOwned(req.user.id, req.params.id)) return res.status(403).json({ success: false, message: 'Gardener not under your supervision' });
+    if (!await require('./asset.controller').guardDeactivation(req, res, req.params.id)) return;
     await User.update({ is_active: false }, { where: { id: req.params.id, role: 'gardener' } });
     res.json({ success: true, message: 'Gardener rejected' });
   } catch (err) {
@@ -155,6 +156,7 @@ exports.toggleGardener = async (req, res) => {
     const { is_active } = req.body;
     const gardener = await User.findOne({ where: { id: req.params.id, role: 'gardener' } });
     if (!gardener) return res.status(404).json({ success: false, message: 'Gardener not found' });
+    if (!is_active && gardener.is_active && !await require('./asset.controller').guardDeactivation(req, res, gardener.id)) return;
     await gardener.update({ is_active: !!is_active });
     res.json({ success: true, message: `Gardener ${is_active ? 'activated' : 'deactivated'}` });
   } catch (err) {
@@ -175,6 +177,7 @@ exports.updateGardener = async (req, res) => {
     if (email !== undefined) updates.email = email;
     if (city !== undefined) updates.city = city;
     if (is_active !== undefined) updates.is_active = !!is_active;
+    if (updates.is_active === false && gardener.is_active && !await require('./asset.controller').guardDeactivation(req, res, gardener.id)) return;
     await gardener.update(updates);
 
     const { bio, experience_years, is_available } = req.body;

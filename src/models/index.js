@@ -118,7 +118,8 @@ const VisitChecklistResponse = sequelize.define('VisitChecklistResponse', {
   next_action: { type: DataTypes.STRING(255) },          // recommended next visit/action
   next_action_date: { type: DataTypes.DATEONLY },
   submitted_at: { type: DataTypes.DATE },
-  locked: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false }
+  locked: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  reminder_sent_at: { type: DataTypes.DATE }             // next_action_date due-soon reminder sent
 }, { tableName: 'visit_checklist_responses', underscored: true });
 
 // ─── CUSTOMER REQUEST (Visit Report spec §6: add-ons with status workflow) ────
@@ -141,7 +142,13 @@ const CustomerRequest = sequelize.define('CustomerRequest', {
   created_by: { type: DataTypes.INTEGER },
   handled_by: { type: DataTypes.INTEGER },
   admin_notes: { type: DataTypes.TEXT },
-  status_history: { type: DataTypes.JSON, defaultValue: [] }  // [{status, at, by}]
+  status_history: { type: DataTypes.JSON, defaultValue: [] },  // [{status, at, by}]
+  // Conversion into a sales lead and/or an ops follow-up task (spec §11).
+  lead_id: { type: DataTypes.INTEGER },
+  task_id: { type: DataTypes.INTEGER },
+  converted_to: { type: DataTypes.STRING(10) },               // lead | task
+  converted_at: { type: DataTypes.DATE },
+  converted_by: { type: DataTypes.INTEGER }
 }, { tableName: 'customer_requests', underscored: true });
 
 // ─── TOOLS & ASSETS (Visit Report spec §20) ───────────────────────────────────
@@ -154,7 +161,8 @@ const Asset = sequelize.define('Asset', {
   category: { type: DataTypes.STRING(60), allowNull: false },                  // khurpi, pruner, uniform, …
   is_consumable: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   status: {
-    type: DataTypes.ENUM('available', 'allocated', 'maintenance', 'damaged', 'lost', 'retired'),
+    // allocated = issued, not yet acknowledged; in_use = gardener acknowledged receipt
+    type: DataTypes.ENUM('available', 'allocated', 'in_use', 'maintenance', 'damaged', 'lost', 'retired'),
     allowNull: false, defaultValue: 'available'
   },
   condition: { type: DataTypes.STRING(20), defaultValue: 'new' },              // new | good | fair | damaged
@@ -163,6 +171,7 @@ const Asset = sequelize.define('Asset', {
   photo_url: { type: DataTypes.STRING(500) },
   last_service_date: { type: DataTypes.DATEONLY },
   next_service_due: { type: DataTypes.DATEONLY },
+  operating_hours: { type: DataTypes.DECIMAL(10, 1) },                        // machine hour meter, last reading
   notes: { type: DataTypes.TEXT }
 }, { tableName: 'assets', underscored: true });
 
@@ -185,7 +194,10 @@ const AssetAllocation = sequelize.define('AssetAllocation', {
   received_by: { type: DataTypes.INTEGER },
   condition_at_return: { type: DataTypes.STRING(20) },                         // good | damaged | broken | missing
   return_photo_url: { type: DataTypes.STRING(500) },
-  notes: { type: DataTypes.TEXT }
+  notes: { type: DataTypes.TEXT },
+  approved_by: { type: DataTypes.INTEGER },                                    // high-value issue approver (supervisor/admin)
+  approved_at: { type: DataTypes.DATE },
+  replaced_by_allocation_id: { type: DataTypes.INTEGER }                       // set when status = replaced
 }, { tableName: 'asset_allocations', underscored: true });
 
 const AssetEvent = sequelize.define('AssetEvent', {
@@ -194,7 +206,7 @@ const AssetEvent = sequelize.define('AssetEvent', {
   allocation_id: { type: DataTypes.INTEGER },
   event: {
     type: DataTypes.ENUM('created', 'updated', 'issued', 'acknowledged', 'returned', 'transferred',
-      'damage_reported', 'lost_reported', 'maintenance', 'status_change'),
+      'damage_reported', 'lost_reported', 'maintenance', 'status_change', 'replaced'),
     allowNull: false
   },
   actor_id: { type: DataTypes.INTEGER },
@@ -211,7 +223,9 @@ const AssetMaintenance = sequelize.define('AssetMaintenance', {
   cost_paise: { type: DataTypes.INTEGER },
   vendor: { type: DataTypes.STRING(100) },
   notes: { type: DataTypes.TEXT },
-  recorded_by: { type: DataTypes.INTEGER }
+  recorded_by: { type: DataTypes.INTEGER },
+  service_type: { type: DataTypes.STRING(20) },                                // service | repair
+  operating_hours: { type: DataTypes.DECIMAL(10, 1) }                          // hour-meter reading at service
 }, { tableName: 'asset_maintenance', underscored: true });
 
 // ─── GARDENER EARNINGS LEDGER (Policy v1.1 pay models) ───────────────────────
@@ -655,7 +669,11 @@ const BookingTracking = sequelize.define('BookingTracking', {
   gardener_id: { type: DataTypes.INTEGER, allowNull: false },
   latitude: { type: DataTypes.DECIMAL(10, 8), allowNull: false },
   longitude: { type: DataTypes.DECIMAL(11, 8), allowNull: false },
-  status: { type: DataTypes.STRING(50) }
+  status: { type: DataTypes.STRING(50) },                  // booking status when recorded (en_route = travel)
+  accuracy_m: { type: DataTypes.DECIMAL(8, 2) },           // device-reported accuracy, metres
+  speed_mps: { type: DataTypes.DECIMAL(8, 2) },
+  is_mocked: { type: DataTypes.BOOLEAN },
+  recorded_at: { type: DataTypes.DATE }                    // device time of the fix (server time is created_at)
 }, { tableName: 'booking_tracking' });
 
 // ─── NOTIFICATION ─────────────────────────────────────────────────────────────
@@ -1574,7 +1592,18 @@ const VisitPhoto = sequelize.define('VisitPhoto', {
   url: { type: DataTypes.STRING(500), allowNull: false },
   latitude: { type: DataTypes.DECIMAL(10, 8) },
   longitude: { type: DataTypes.DECIMAL(11, 8) },
-  taken_at: { type: DataTypes.DATE }
+  taken_at: { type: DataTypes.DATE },
+  // Visit report spec §7: caption, photographer role, capture metadata.
+  caption: { type: DataTypes.STRING(300) },
+  uploader_role: { type: DataTypes.STRING(20) },           // gardener | supervisor | admin
+  uploaded_by: { type: DataTypes.INTEGER },
+  capture_source: { type: DataTypes.STRING(20) },          // camera | gallery | unknown
+  accuracy_m: { type: DataTypes.DECIMAL(8, 2) },
+  // Admin override: hidden photos stay on record but leave the customer report.
+  hidden: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  hidden_by: { type: DataTypes.INTEGER },
+  hidden_reason: { type: DataTypes.STRING(300) },
+  hidden_at: { type: DataTypes.DATE }
 }, { tableName: 'visit_photos', underscored: true });
 
 // ─── PLANT HEALTH REPORT ──────────────────────────────────────────────────────
@@ -1617,7 +1646,12 @@ const VisitMaterial = sequelize.define('VisitMaterial', {
   unit: { type: DataTypes.STRING(20) },
   // Visit report spec §5: compost/fertilizer service history
   material_type: { type: DataTypes.STRING(30) },        // compost | vermicompost | manure | fertilizer | pest_control | other
-  next_due_date: { type: DataTypes.DATEONLY }           // next recommended application
+  next_due_date: { type: DataTypes.DATEONLY },          // next recommended application
+  area_treated: { type: DataTypes.STRING(255) },        // plants/area treated (spec §5)
+  note: { type: DataTypes.TEXT },                       // gardener note
+  applied_at: { type: DataTypes.DATE },                 // application date/time (automatic)
+  checklist_key: { type: DataTypes.STRING(60) },        // checklist item it details ("if Done" record)
+  reminder_sent_at: { type: DataTypes.DATE }            // due-soon reminder sent
 }, { tableName: 'visit_materials', underscored: true });
 
 // ─── ATTENDANCE ───────────────────────────────────────────────────────────────
@@ -1632,7 +1666,22 @@ const Attendance = sequelize.define('Attendance', {
   checkout_at: { type: DataTypes.DATE },
   checkout_lat: { type: DataTypes.DECIMAL(10, 8) },
   checkout_lng: { type: DataTypes.DECIMAL(11, 8) },
-  hours: { type: DataTypes.DECIMAL(5, 2) }
+  hours: { type: DataTypes.DECIMAL(5, 2) },
+  // Policy 12d / 12h: GPS quality, distance + lateness flags, ops corrections.
+  checkin_accuracy_m: { type: DataTypes.DECIMAL(8, 2) },
+  checkout_accuracy_m: { type: DataTypes.DECIMAL(8, 2) },
+  checkin_mocked: { type: DataTypes.BOOLEAN },
+  checkout_mocked: { type: DataTypes.BOOLEAN },
+  checkin_distance_m: { type: DataTypes.INTEGER },      // to nearest job / start point
+  late_minutes: { type: DataTypes.INTEGER },            // past shift_start + grace
+  flags: { type: DataTypes.JSON },                      // ['far_checkin','late','mock_location','weak_gps','no_checkout_geo','missing_checkout','corrected']
+  needs_review: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  original: { type: DataTypes.JSON },                   // the record as first captured, before any correction
+  corrections: { type: DataTypes.JSON },                // [{at, by, by_name, reason, before, after}]
+  corrected_by: { type: DataTypes.INTEGER },
+  corrected_at: { type: DataTypes.DATE },
+  checkout_reminder_sent_at: { type: DataTypes.DATE },
+  missing_checkout_reported_at: { type: DataTypes.DATE }
 }, {
   tableName: 'attendance',
   underscored: true,
@@ -1675,6 +1724,117 @@ const ChecklistTemplate = sequelize.define('ChecklistTemplate', {
   service_type: { type: DataTypes.ENUM('ondemand', 'subscription'), allowNull: false, unique: true },
   items: { type: DataTypes.JSON, allowNull: false, defaultValue: [] }
 }, { tableName: 'checklist_templates', underscored: true });
+
+// ─── VISIT REPORT META (Visit Report spec §4, §8, §9, §15) ────────────────────
+// One row per visit for everything the report needs beyond the booking row:
+// the overall plant-health category, gardener notes draft, GPS/KM results and
+// quality flags, review / follow-up state, customer view + confirmation.
+const VisitReport = sequelize.define('VisitReport', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false, unique: true },
+  // excellent | good | needs_attention | pest_disease_suspected | critical | not_assessable
+  plant_health_category: { type: DataTypes.STRING(30) },
+  plant_health_note: { type: DataTypes.TEXT },
+  plant_health_set_by: { type: DataTypes.INTEGER },
+  plant_health_set_at: { type: DataTypes.DATE },
+  gardener_notes: { type: DataTypes.TEXT },             // saved during the visit (completion copies into bookings.gardener_notes)
+  // Visit start GPS (OTP verify) and end GPS accuracy.
+  start_latitude: { type: DataTypes.DECIMAL(10, 8) },
+  start_longitude: { type: DataTypes.DECIMAL(11, 8) },
+  start_accuracy_m: { type: DataTypes.DECIMAL(8, 2) },
+  end_accuracy_m: { type: DataTypes.DECIMAL(8, 2) },
+  gps_events: { type: DataTypes.JSON },                 // [{at, status:'off'|'denied'|'on'|'weak', note}]
+  // Computed at completion (and lazily for older visits).
+  travel_km: { type: DataTypes.DECIMAL(8, 2) },         // en_route → arrival only
+  service_km: { type: DataTypes.DECIMAL(8, 2) },        // movement during the service (info only)
+  gps_status: { type: DataTypes.STRING(20) },           // ok | partial | unavailable
+  flags: { type: DataTypes.JSON },                      // ['high_speed','gps_stale','long_idle','gps_unavailable','mock_location','abnormal_km','abnormal_duration','gallery_photo','customer_disputed', …]
+  computed_at: { type: DataTypes.DATE },
+  needs_review: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  review_reasons: { type: DataTypes.JSON },
+  reviewed_by: { type: DataTypes.INTEGER },
+  reviewed_at: { type: DataTypes.DATE },
+  review_note: { type: DataTypes.TEXT },
+  follow_up_required: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  follow_up_reason: { type: DataTypes.TEXT },
+  follow_up_date: { type: DataTypes.DATEONLY },
+  // Report lock: the report locks on completion; an admin reopen unlocks it.
+  reopened_at: { type: DataTypes.DATE },
+  reopened_by: { type: DataTypes.INTEGER },
+  relocked_at: { type: DataTypes.DATE },
+  customer_viewed_at: { type: DataTypes.DATE },
+  customer_confirmation: { type: DataTypes.STRING(20) }, // confirmed | disputed (null = no response)
+  customer_confirmation_note: { type: DataTypes.TEXT },
+  customer_confirmed_at: { type: DataTypes.DATE }
+}, { tableName: 'visit_reports', underscored: true });
+
+// Every admin edit/override on a visit report (spec §11, §13 audit trail):
+// who, when, what, before/after and why. Append-only.
+const VisitReportAudit = sequelize.define('VisitReportAudit', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false },
+  entity: { type: DataTypes.STRING(30), allowNull: false },   // checklist | summary | plant_health | photo | material | health_report | report
+  entity_id: { type: DataTypes.INTEGER },
+  action: { type: DataTypes.STRING(20), allowNull: false },   // edit | hide | unhide | delete | create | reopen | lock | review
+  before_value: { type: DataTypes.JSON },
+  after_value: { type: DataTypes.JSON },
+  reason: { type: DataTypes.TEXT },
+  actor_id: { type: DataTypes.INTEGER },
+  actor_name: { type: DataTypes.STRING(100) },
+  actor_role: { type: DataTypes.STRING(20) }
+}, { tableName: 'visit_report_audits', underscored: true, updatedAt: false, indexes: [{ fields: ['booking_id'] }] });
+
+// Checklist version history: every save (gardener or admin) appends a row.
+const VisitChecklistVersion = sequelize.define('VisitChecklistVersion', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false },
+  version: { type: DataTypes.INTEGER, allowNull: false },
+  items: { type: DataTypes.JSON },
+  next_action: { type: DataTypes.STRING(255) },
+  next_action_date: { type: DataTypes.DATEONLY },
+  saved_by: { type: DataTypes.INTEGER },
+  saved_role: { type: DataTypes.STRING(20) },
+  reason: { type: DataTypes.TEXT }
+}, { tableName: 'visit_checklist_versions', underscored: true, updatedAt: false, indexes: [{ fields: ['booking_id', 'version'] }] });
+
+// Ops follow-up task (spec §11/§12): low ratings, converted customer
+// requests, disputes, follow-ups, missing check-outs. source_key makes
+// automatic creation idempotent.
+const OpsTask = sequelize.define('OpsTask', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  type: { type: DataTypes.STRING(30), allowNull: false },     // low_rating | customer_request | follow_up | visit_dispute | visit_review | missing_checkout
+  status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'open' }, // open | in_progress | done | cancelled
+  title: { type: DataTypes.STRING(200), allowNull: false },
+  description: { type: DataTypes.TEXT },
+  booking_id: { type: DataTypes.INTEGER },
+  customer_id: { type: DataTypes.INTEGER },
+  gardener_id: { type: DataTypes.INTEGER },
+  customer_request_id: { type: DataTypes.INTEGER },
+  attendance_id: { type: DataTypes.INTEGER },
+  due_date: { type: DataTypes.DATEONLY },
+  assigned_to: { type: DataTypes.INTEGER },
+  created_by: { type: DataTypes.INTEGER },                     // null = system
+  resolved_by: { type: DataTypes.INTEGER },
+  resolved_at: { type: DataTypes.DATE },
+  resolution_note: { type: DataTypes.TEXT },
+  source_key: { type: DataTypes.STRING(80), unique: true }
+}, { tableName: 'ops_tasks', underscored: true, indexes: [{ fields: ['status'] }, { fields: ['type'] }] });
+
+// Gardener tool request (spec §20.4): saved and tracked through approval and
+// fulfilment (fulfilment issues an asset → allocation).
+const AssetRequest = sequelize.define('AssetRequest', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  category: { type: DataTypes.STRING(60) },
+  note: { type: DataTypes.TEXT, allowNull: false },
+  replaces_allocation_id: { type: DataTypes.INTEGER },        // a replacement for a tool they hold
+  status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'pending' }, // pending | approved | rejected | fulfilled
+  reviewed_by: { type: DataTypes.INTEGER },
+  reviewed_at: { type: DataTypes.DATE },
+  review_note: { type: DataTypes.TEXT },
+  fulfilled_allocation_id: { type: DataTypes.INTEGER },
+  fulfilled_at: { type: DataTypes.DATE }
+}, { tableName: 'asset_requests', underscored: true });
 
 // ─── ASSOCIATIONS ─────────────────────────────────────────────────────────────
 Tip.belongsTo(TipPayout, { foreignKey: 'payout_id', as: 'payout' });
@@ -1729,6 +1889,12 @@ AssetAllocation.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 Asset.hasMany(AssetEvent, { foreignKey: 'asset_id', as: 'events' });
 AssetEvent.belongsTo(User, { foreignKey: 'actor_id', as: 'actor' });
 Asset.hasMany(AssetMaintenance, { foreignKey: 'asset_id', as: 'maintenance' });
+Booking.hasOne(VisitReport, { foreignKey: 'booking_id', as: 'visitReport', constraints: false });
+VisitReport.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
+OpsTask.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
+OpsTask.belongsTo(User, { foreignKey: 'customer_id', as: 'customer', constraints: false });
+OpsTask.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
+AssetRequest.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
 
 Subscription.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
 Subscription.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
@@ -1970,6 +2136,11 @@ module.exports = {
   Attendance,
   LeaveRequest,
   Escalation,
-  ChecklistTemplate
+  ChecklistTemplate,
+  VisitReport,
+  VisitReportAudit,
+  VisitChecklistVersion,
+  OpsTask,
+  AssetRequest
 };
 

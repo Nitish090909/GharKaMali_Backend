@@ -812,8 +812,28 @@ exports.verifyVisitOtp = async (req, res) => {
 
     await logBookingEvent(booking.id, 'otp_accepted', req.user.id, 'gardener', null, 'OTP verified, service started');
 
+    // Visit report spec §8: START VISIT captures GPS (+ accuracy) when the app sends it.
+    try {
+      const Q = require('../services/visitQuality.service');
+      const sLat = parseFloat(req.body.latitude), sLng = parseFloat(req.body.longitude);
+      const acc = parseFloat(req.body.accuracy_m ?? req.body.accuracy);
+      if (Q.validCoord(sLat, sLng) || Number.isFinite(acc)) {
+        const vr = await Q.ensureReport(booking.id);
+        await vr.update({
+          ...(Q.validCoord(sLat, sLng) ? { start_latitude: sLat, start_longitude: sLng } : {}),
+          ...(Number.isFinite(acc) ? { start_accuracy_m: acc } : {})
+        });
+      }
+    } catch (e) { console.error('[visit] start GPS capture failed:', e.message); }
+
     const customer = await User.findByPk(booking.customer_id);
     await sendWhatsApp(customer.phone, `🌿 *GharKaMali*\nYour garden service has started! Estimated completion: 1-2 hours.`);
+    // Spec §13: visit started → push + in-app, not WhatsApp only.
+    require('../services/notification.service').notifyUserEverywhere(booking.customer_id, {
+      title: '🌿 Visit Started',
+      body: `Your gardener has started the visit for booking ${booking.booking_number}.`,
+      type: 'info', data: { type: 'visit_started', screen: 'booking', booking_id: String(booking.id) }
+    }).catch(() => {});
 
     res.json({ success: true, message: 'Visit started', data: booking });
   } catch (err) {
@@ -917,30 +937,15 @@ exports.updateBookingStatus = async (req, res) => {
         return res.status(409).json({ success: false, message: 'Booking is already completed' });
       }
 
-      // Server-side proof-of-work: an after photo is mandatory to complete the
-      // visit (VisitPhoto type=after, or the legacy after_image upload/column),
-      // unless the admin disabled it via SystemSetting 'visit_photos_required' = '0'.
-      const photoSetting = await SystemSetting.findOne({ where: { key: 'visit_photos_required' } });
-      if (photoSetting?.value !== '0') {
-        const hasAfterPhoto = (await VisitPhoto.count({ where: { booking_id: booking.id, type: 'after' } })) > 0
-          || !!booking.after_image
-          || !!(req.files && req.files.after_image);
-        if (!hasAfterPhoto) {
-          return res.status(400).json({ success: false, message: 'After photo is required to complete the visit' });
-        }
+      // Server-side completion rules (visit report spec §3/§7/§14): after +
+      // before photo, notes, overall plant health, required checklist items —
+      // each with an admin exception switch (SystemSetting; see
+      // visitQuality.service SETTING_DEFAULTS for keys and defaults).
+      const gate = await require('./visitReport.controller').checkCompletion(booking, req.body || {}, req.files);
+      if (gate.error) {
+        return res.status(400).json({ success: false, message: gate.error, ...(gate.missing ? { missing: gate.missing } : {}) });
       }
-
-      // Optional checklist gate (visit report spec §14): OFF by default so
-      // current app builds keep completing visits; enable via SystemSetting
-      // 'visit_checklist_required' = '1' once the checklist UI has rolled out.
-      const checklistSetting = await SystemSetting.findOne({ where: { key: 'visit_checklist_required' } });
-      if (checklistSetting?.value === '1') {
-        const { VisitChecklistResponse } = require('../models');
-        const hasChecklist = await VisitChecklistResponse.count({ where: { booking_id: booking.id } });
-        if (!hasChecklist) {
-          return res.status(400).json({ success: false, message: 'Complete the visit checklist before finishing the visit' });
-        }
-      }
+      const completionNotes = gate.notes || null; // notes saved during the visit count too
 
       updates.completed_at = new Date();
 
@@ -982,8 +987,8 @@ exports.updateBookingStatus = async (req, res) => {
       if (req.body.checklist_done) {
         try { checklistDone = JSON.parse(req.body.checklist_done); } catch (_) {}
       }
-      if (checklistDone.length > 0 || gardener_notes) {
-        updates.gardener_notes = JSON.stringify({ tasks: checklistDone, notes: gardener_notes || null });
+      if (checklistDone.length > 0 || gardener_notes || completionNotes) {
+        updates.gardener_notes = JSON.stringify({ tasks: checklistDone, notes: gardener_notes || completionNotes || null });
       }
 
       const customer = await User.findByPk(booking.customer_id);
@@ -1025,18 +1030,10 @@ exports.updateBookingStatus = async (req, res) => {
       require('../services/gardenerEarnings.service').accrueForCompletedBooking(booking.id)
         .catch(e => console.error('[earnings] completion accrual failed:', e.message));
 
-      // Lock the visit checklist — the report becomes the customer's proof of
-      // service; further edits need an admin reopen (visit report spec §14).
-      require('../models').VisitChecklistResponse
-        .update({ locked: true }, { where: { booking_id: booking.id } })
-        .catch(e => console.error('[visit] checklist lock failed:', e.message));
-
-      // Tell the customer their report is ready (spec §13 notifications).
-      require('../services/notification.service').notifyUser(booking.customer_id, {
-        title: '📋 Visit Report Ready',
-        body: `Your visit report for ${booking.booking_number} is ready — photos, work done and plant health inside.`,
-        type: 'info', data: { booking_id: booking.id, report: true }
-      }).catch(() => {});
+      // Lock the report (proof of service; edits need an admin reopen), compute
+      // travel KM + GPS quality flags, push "report ready" to the customer and
+      // raise review / follow-up items (visit report spec §8/§13/§14).
+      require('./visitReport.controller').afterCompletion(booking, req.body || {});
     }
 
     res.json({ success: true, message: 'Status updated', data: booking });
@@ -1061,13 +1058,23 @@ exports.rateBooking = async (req, res) => {
 
     await booking.update({ rating, review, rating_tags: ratingTags?.length ? ratingTags : null, rated_at: new Date() });
 
-    // Low rating → follow-up task for ops (spec §12). Threshold: 3 and below.
-    if (rating <= 3) {
+    // Low rating → tracked ops follow-up task (spec §12). Threshold is the
+    // admin setting low_rating_threshold (default 3: ratings of 3★ and below).
+    const Q = require('../services/visitQuality.service');
+    const threshold = Q.num(await Q.getSettings(), 'low_rating_threshold');
+    if (rating <= threshold) {
       require('../services/notification.service').notifyAdmins({
         title: '⚠️ Low Visit Rating — Follow Up',
         body: `Booking ${booking.booking_number} rated ${rating}★${ratingTags?.length ? ` (${ratingTags.join(', ')})` : ''}. Contact the customer.`,
         type: 'warning', data: { booking_id: booking.id }
       }).catch(() => {});
+      await require('../services/opsTasks.service').createTask({
+        type: 'low_rating',
+        title: `Low rating ${rating}★ on ${booking.booking_number} — call the customer`,
+        description: [ratingTags?.length ? `Tags: ${ratingTags.join(', ')}` : null, review ? `Review: ${String(review).slice(0, 1000)}` : null].filter(Boolean).join('\n') || null,
+        booking_id: booking.id, customer_id: booking.customer_id, gardener_id: booking.gardener_id,
+        created_by: req.user.id, source_key: `low_rating:${booking.id}`
+      }, { notify: false });
     }
 
     // Update gardener rating (ratings excluded on appeal don't count — policy 8.2)
@@ -1114,8 +1121,23 @@ exports.updateLocation = async (req, res) => {
     const { latitude, longitude, booking_id } = req.body;
     await GardenerProfile.update({ current_latitude: latitude, current_longitude: longitude, last_location_update: new Date() }, { where: { user_id: req.user.id } });
 
+    // Visit trail (spec §8): only the gardener's own booking, only during an
+    // active visit, tagged with the leg (booking status) and GPS quality.
     if (booking_id) {
-      await BookingTracking.create({ booking_id, gardener_id: req.user.id, latitude, longitude });
+      const bk = await Booking.findByPk(booking_id, { attributes: ['id', 'gardener_id', 'status'] });
+      if (bk && bk.gardener_id === req.user.id && ['en_route', 'arrived', 'in_progress'].includes(bk.status)) {
+        const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : null; };
+        const rec = req.body.recorded_at || req.body.timestamp;
+        const recAt = rec && !isNaN(new Date(rec)) ? new Date(rec) : null;
+        const mocked = req.body.is_mocked ?? req.body.mocked;
+        await BookingTracking.create({
+          booking_id: bk.id, gardener_id: req.user.id, latitude, longitude, status: bk.status,
+          accuracy_m: num(req.body.accuracy_m ?? req.body.accuracy),
+          speed_mps: num(req.body.speed_mps ?? req.body.speed),
+          is_mocked: mocked === undefined ? null : (mocked === true || mocked === 'true' || mocked === 1 || mocked === '1'),
+          recorded_at: recAt
+        });
+      }
     }
 
     res.json({ success: true, message: 'Location updated' });
