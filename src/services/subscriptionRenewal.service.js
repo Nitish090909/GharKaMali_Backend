@@ -20,7 +20,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 const { Op } = require('sequelize');
 const {
-  Subscription, SubscriptionRenewal, Payment, User, sequelize,
+  Subscription, SubscriptionRenewal, Payment, User, IssuedInvoice, sequelize,
 } = require('../models');
 const monthly = require('./monthlyPlans.service');
 const walletService = require('./wallet.service');
@@ -335,6 +335,14 @@ async function fulfillRenewal(renewalId, paymentId, method) {
     const lastDate = dates[dates.length - 1];
     const periodEnd = lastDate > ymd(row.period_end) ? lastDate : ymd(row.period_end);
 
+    // Freeze what the subscription billed for the period being replaced — its
+    // tax invoice was already issued and must keep printing these figures.
+    const priorPeriod = {
+      start_date: sub.start_date, end_date: sub.end_date,
+      amount_paid: sub.amount_paid, coupon_code: sub.coupon_code, discount_amount: sub.discount_amount,
+      plant_count: sub.plant_count, visits_total: sub.visits_total, plan_snapshot: sub.plan_snapshot,
+    };
+
     await sub.update({
       status: 'active',
       start_date: row.period_start,
@@ -351,12 +359,15 @@ async function fulfillRenewal(renewalId, paymentId, method) {
     }, { transaction: t });
     await row.update({
       status: 'paid', paid_at: new Date(), method, payment_id: paymentId || row.payment_id,
-      visit_dates: dates, period_end: periodEnd, last_error: null,
+      visit_dates: dates, period_end: periodEnd, last_error: null, prior_period: priorPeriod,
       ...(replan ? { unavailable_dates: replan.unavailable.length ? replan.unavailable : null } : {}),
     }, { transaction: t });
     return { row, sub, dates };
   });
   if (!outcome) return false;
+  // Money is in: mint this renewal's own GST invoice number (ONL series).
+  try { await require('./invoiceNumber.service').getOrCreateInvoiceIssue('renewal', outcome.row.id); }
+  catch (e) { console.error(`[renewal] invoice number for renewal ${outcome.row.id} failed:`, e.message); }
   if (replan?.unavailable.length) {
     notifyOps({
       title: '⚠️ Renewal visit with no gardener capacity',
@@ -427,6 +438,7 @@ async function renewalStatus(sub) {
   const amount = row ? Number(row.amount) : Number(sub.plan_snapshot?.total || sub.amount_paid || 0);
   const w = await walletSummary(sub.customer_id, amount);
   const shownMandate = w.mandate || await autopay.awaitingMandate(sub.customer_id);
+  const history = await paidRenewals(sub.id);
   return {
     auto_renew: !!sub.auto_renew,
     renews_on: addDays(ymd(sub.end_date), 1),
@@ -440,11 +452,33 @@ async function renewalStatus(sub) {
     wallet_balance: w.balance,
     shortfall: w.shortfall,
     autopay: autopay.publicView(shownMandate),
+    // Paid renewals, newest first — each has its own tax invoice
+    // (GET /renewals/:id/invoice).
+    history,
   };
+}
+
+async function paidRenewals(subscriptionId, limit = 24) {
+  const rows = await SubscriptionRenewal.findAll({
+    where: { subscription_id: subscriptionId, status: 'paid' },
+    order: [['period_start', 'DESC']], limit,
+  });
+  if (!rows.length) return [];
+  const issued = await IssuedInvoice.findAll({
+    where: { entity_type: 'renewal', entity_id: rows.map((r) => r.id) },
+    attributes: ['entity_id', 'invoice_number'],
+  });
+  const numberOf = Object.fromEntries(issued.map((i) => [i.entity_id, i.invoice_number]));
+  return rows.map((r) => ({
+    id: r.id, period_start: r.period_start, period_end: r.period_end,
+    amount: Number(r.amount), method: r.method, paid_at: r.paid_at,
+    invoice_number: numberOf[r.id] || null,
+    invoice_path: `/renewals/${r.id}/invoice`,
+  }));
 }
 
 module.exports = {
   NOTICE_DAYS, CHARGE_DAYS, GRACE_DAYS,
   prepareUpcoming, chargeDue, expireOverdue, attempt, fulfillRenewal, onRecurringPaymentFailed, onWalletTopup,
-  runDaily, renewalStatus, isRenewable,
+  runDaily, renewalStatus, isRenewable, paidRenewals,
 };

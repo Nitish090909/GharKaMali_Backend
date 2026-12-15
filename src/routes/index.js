@@ -582,6 +582,7 @@ const invoiceHandler = (type) => async (req, res) => {
 router.get('/admin/bookings/:id/invoice', authenticate, authorize('admin', 'supervisor'), invoiceHandler('booking'));
 router.get('/admin/subscriptions/:id/invoice', authenticate, authorize('admin'), invoiceHandler('subscription'));
 router.get('/admin/shop/orders/:id/invoice', authenticate, authorize('admin', 'supervisor'), invoiceHandler('order'));
+router.get('/admin/renewals/:id/invoice', authenticate, authorize('admin'), invoiceHandler('renewal'));
 
 // ── MANUAL INVOICE / BOOKING (admin-created, for offline customers) ─────────────
 const manualInvoiceCtrl = require('../controllers/manualInvoice.controller');
@@ -597,8 +598,8 @@ router.patch('/admin/manual-invoices/:id', authenticate, authorize('admin'), man
 // may only download an invoice for their own booking / subscription / order.
 const ownedInvoiceHandler = (type, model, ownerField = 'customer_id') => async (req, res) => {
   try {
-    const { Booking, Subscription, Order } = require('../models');
-    const Models = { Booking, Subscription, Order };
+    const { Booking, Subscription, Order, SubscriptionRenewal } = require('../models');
+    const Models = { Booking, Subscription, Order, SubscriptionRenewal };
     const record = await Models[model].findByPk(req.params.id, { attributes: ['id', ownerField] });
     if (!record) return res.status(404).json({ success: false, message: `${type} not found` });
     if (record[ownerField] !== req.user.id) {
@@ -613,6 +614,8 @@ const ownedInvoiceHandler = (type, model, ownerField = 'customer_id') => async (
 router.get('/bookings/:id/invoice', authenticate, ownedInvoiceHandler('booking', 'Booking'));
 router.get('/subscriptions/:id/invoice', authenticate, ownedInvoiceHandler('subscription', 'Subscription'));
 router.get('/shop/orders/:id/invoice', authenticate, ownedInvoiceHandler('order', 'Order'));
+// One tax invoice per paid monthly-plan renewal (ids from GET /subscriptions/:id/renewal → history).
+router.get('/renewals/:id/invoice', authenticate, ownedInvoiceHandler('renewal', 'SubscriptionRenewal'));
 
 router.post('/admin/rewards', authenticate, authorize('admin'), adminCtrl.createRewardPenalty);
 router.get('/admin/rewards', authenticate, authorize('admin'), adminCtrl.getRewardPenalties);

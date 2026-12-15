@@ -7,7 +7,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 const { Op } = require('sequelize');
 const {
-  sequelize, Booking, Order, Subscription, ManualInvoice, IssuedInvoice, InvoiceCounter,
+  sequelize, Booking, Order, Subscription, ManualInvoice, IssuedInvoice, InvoiceCounter, SubscriptionRenewal,
 } = require('../models');
 const { financialYear, formatInvoiceNumber } = require('../config/invoice.config');
 
@@ -17,11 +17,12 @@ const channelFor = (entityType) => (entityType === 'manual' ? 'OFF' : 'ONL');
 const createdAtOf = (e) => new Date(e.createdAt || e.created_at);
 
 async function buildPlan() {
-  const [bookings, orders, subscriptions, manuals, oldRows] = await Promise.all([
+  const [bookings, orders, subscriptions, manuals, renewals, oldRows] = await Promise.all([
     Booking.findAll({ where: { status: { [Op.notIn]: SKIP_BOOKING_STATUS } } }),
     Order.findAll({ where: { status: { [Op.notIn]: SKIP_ORDER_STATUS } } }),
     Subscription.findAll(),
     ManualInvoice.findAll(),
+    SubscriptionRenewal.findAll({ where: { status: 'paid' } }),
     IssuedInvoice.findAll(),
   ]);
   const oldByKey = new Map(oldRows.map((r) => [`${r.entity_type}:${r.entity_id}`, r.invoice_number]));
@@ -31,6 +32,8 @@ async function buildPlan() {
     ...orders.map((e) => ({ entity_type: 'order', entity_id: e.id, created_at: createdAtOf(e), ref: e.order_number || `ORD-${e.id}` })),
     ...subscriptions.map((e) => ({ entity_type: 'subscription', entity_id: e.id, created_at: createdAtOf(e), ref: `SUB-${e.id}` })),
     ...manuals.map((e) => ({ entity_type: 'manual', entity_id: e.id, created_at: createdAtOf(e), ref: e.invoice_number })),
+    // A renewal is invoiced when it is paid, not when its row was prepared.
+    ...renewals.map((e) => ({ entity_type: 'renewal', entity_id: e.id, created_at: new Date(e.paid_at || e.updatedAt || e.updated_at), ref: `SUB-${e.subscription_id}/R${e.id}` })),
   ].sort((a, b) =>
     a.created_at - b.created_at ||
     a.entity_type.localeCompare(b.entity_type) ||

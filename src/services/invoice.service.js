@@ -17,7 +17,7 @@ const fs = require('fs');
 const PDFDocument = require('pdfkit');
 const {
   Booking, Subscription, Order, OrderItem, Product, ProductCategory, User,
-  ServicePlan, Geofence, BookingAddOn, AddOnService, ManualInvoice, Payment,
+  ServicePlan, Geofence, BookingAddOn, AddOnService, ManualInvoice, Payment, SubscriptionRenewal,
 } = require('../models');
 const {
   COMPANY, BANK, TERMS, FOOTER_BADGES, SERVICE_SAC, LANDSCAPE_SAC, hsnForProduct,
@@ -262,6 +262,9 @@ async function buildSubscriptionInvoice(id) {
     ],
   });
   if (!s) return null;
+  // A renewed monthly plan has had its billing fields overwritten by the later
+  // period — read back what THIS (first) invoice actually billed.
+  const billed = await firstBilledPeriod(s);
 
   // Online subscriptions start 'pending' and are activated only when Razorpay
   // confirms the payment — no invoice until then. A 'cancelled' sub only gets
@@ -280,15 +283,16 @@ async function buildSubscriptionInvoice(id) {
   const c = s.customer;
   const state = c?.state || '';
   const intra = isIntraState(s.service_address, state);
-  const total = Number(s.amount_paid) || 0;
+  const total = Number(billed.amount_paid) || 0;
   // amount_paid is stored POST-discount; back GST out of the undiscounted
   // amount so taxable/GST reflect the plan price, then deduct the coupon.
-  const discount = round2(Number(s.discount_amount) || 0);
+  const discount = round2(Number(billed.discount_amount) || 0);
   const gross = round2(total + discount);
   const plan = s.plan;
+  const pd = planDetails(plan, billed.plan_snapshot, billed.plant_count);
 
   const inputs = [{
-    description: `Gardening & Plant Maintenance Service${plan ? ` (${plan.name}${plan.max_plants ? ` - Up to ${plan.max_plants} Plants` : ''})` : ''}`,
+    description: `Gardening & Plant Maintenance Service (${pd.label})`,
     hsn: SERVICE_SAC, qty: 1, unit: 'Plan',
     taxableOverride: gross, gstRate: 18,
   }];
@@ -314,13 +318,13 @@ async function buildSubscriptionInvoice(id) {
       phone: c?.phone, gstin: null,
     },
     serviceDetails: {
-      'Start Date': dShort(s.start_date),
-      'End Date': dShort(s.end_date),
+      'Start Date': dShort(billed.start_date),
+      'End Date': dShort(billed.end_date),
       'Service Type': 'Plan Subscription',
-      'No. of Plants': plan?.max_plants ? `Up to ${plan.max_plants} Plants` : '—',
-      'Visit Count': plan?.visits_per_month ? `${plan.visits_per_month} Visits / month` : '—',
-      'Membership Plan': plan?.name || '—',
-      ...(s.coupon_code ? { 'Coupon': s.coupon_code } : {}),
+      'No. of Plants': pd.plants,
+      'Visit Count': pd.visits,
+      'Membership Plan': pd.name,
+      ...(billed.coupon_code ? { 'Coupon': billed.coupon_code } : {}),
     },
     rows, totals: (() => {
       const totals = totalsFrom(rows);
@@ -331,6 +335,104 @@ async function buildSubscriptionInvoice(id) {
       return totals;
     })(), intra,
     discount,
+  };
+}
+
+// Plan wording for an invoice. Custom monthly plans (plan_snapshot) all link to
+// the shared "Monthly Plant Care" card, whose own plants/visits are meaningless
+// — the snapshot holds what the customer actually bought.
+function planDetails(plan, snap, plantCount) {
+  if (snap && (snap.plants || snap.visits)) {
+    const plants = Number(snap.plants) || Number(plantCount) || 0;
+    const visits = Number(snap.visits) || 0;
+    const name = 'Monthly Plant Care';
+    return {
+      name,
+      plants: plants ? `${plants} Plants` : '—',
+      visits: visits ? `${visits} Visits / month` : '—',
+      label: [name, plants && `${plants} Plants`, visits && `${visits} Visits`].filter(Boolean).join(' - '),
+    };
+  }
+  return {
+    name: plan?.name || '—',
+    plants: plan?.max_plants ? `Up to ${plan.max_plants} Plants` : '—',
+    visits: plan?.visits_per_month ? `${plan.visits_per_month} Visits / month` : '—',
+    label: plan ? `${plan.name}${plan.max_plants ? ` - Up to ${plan.max_plants} Plants` : ''}` : 'Plan',
+  };
+}
+
+// What the subscription's OWN invoice billed. Each renewal overwrites the
+// subscription's period/amount and stores the replaced values in prior_period,
+// so the earliest paid renewal holds the first period's figures.
+async function firstBilledPeriod(s) {
+  const current = {
+    start_date: s.start_date, end_date: s.end_date, amount_paid: s.amount_paid,
+    discount_amount: s.discount_amount, coupon_code: s.coupon_code,
+    plan_snapshot: s.plan_snapshot, plant_count: s.plant_count,
+  };
+  const first = await SubscriptionRenewal.findOne({
+    where: { subscription_id: s.id, status: 'paid' }, order: [['period_start', 'ASC']],
+  });
+  if (!first) return current;
+  if (first.prior_period) return { ...current, ...first.prior_period };
+  // Renewed before prior_period existed: rebuild from the original payment.
+  const payments = await Payment.findAll({
+    where: { subscription_id: s.id, status: ['success', 'refunded'] }, order: [['id', 'ASC']],
+  });
+  const original = payments.find((p) => { try { return !JSON.parse(p.notes || '{}').renewal_id; } catch { return true; } });
+  const end = new Date(`${String(first.period_start).slice(0, 10)}T12:00:00Z`);
+  end.setUTCDate(end.getUTCDate() - 1);
+  const start = new Date(end); start.setUTCMonth(start.getUTCMonth() - 1); start.setUTCDate(start.getUTCDate() + 1);
+  return {
+    ...current,
+    start_date: start.toISOString().slice(0, 10), end_date: end.toISOString().slice(0, 10),
+    amount_paid: original ? original.amount : current.amount_paid, discount_amount: 0, coupon_code: null,
+    plan_snapshot: null,
+  };
+}
+
+// One paid monthly-plan renewal = one tax invoice with its own number.
+async function buildRenewalInvoice(id) {
+  const r = await SubscriptionRenewal.findByPk(id);
+  if (!r) return null;
+  if (r.status !== 'paid') throw invoiceNotReady('No invoice yet — this renewal has not been paid.');
+  const s = await Subscription.findByPk(r.subscription_id, {
+    include: [{ model: User, as: 'customer', attributes: ['name', 'phone', 'email', 'city', 'state', 'pincode'] }],
+  });
+  if (!s) return null;
+
+  const c = s.customer;
+  const state = c?.state || '';
+  const intra = isIntraState(s.service_address, state);
+  const pd = planDetails(null, r.quote || {}, s.plant_count);
+  const rows = buildLineRows([{
+    description: `Gardening & Plant Maintenance Service (${pd.label}) - renewal`,
+    hsn: SERVICE_SAC, qty: 1, unit: 'Plan',
+    taxableOverride: round2(Number(r.amount) || 0), gstRate: 18,
+  }], { inclusive: true, intra });
+  const issue = await getOrCreateInvoiceIssue('renewal', r.id);
+
+  return {
+    invoiceNumber: issue.number,
+    invoiceDate: dLong(r.paid_at || issue.issuedAt),
+    referenceLabel: 'Subscription ID', referenceValue: `SUB-${s.id} / R${r.id}`,
+    placeOfSupply: placeOfSupply(state),
+    paymentMode: r.method === 'wallet' ? 'Wallet' : r.method === 'autopay' ? 'Online (Autopay)' : 'Online',
+    paymentStatus: 'PAID',
+    billTo: {
+      name: (c?.name || '').trim() || 'Customer',
+      lines: [s.service_address, [c?.city, c?.state].filter(Boolean).join(', '), c?.pincode].filter(Boolean),
+      phone: c?.phone, gstin: null,
+    },
+    serviceDetails: {
+      'Start Date': dShort(r.period_start),
+      'End Date': dShort(r.period_end),
+      'Service Type': 'Plan Renewal',
+      'No. of Plants': pd.plants,
+      'Visit Count': pd.visits,
+      'Membership Plan': pd.name,
+    },
+    rows, totals: totalsFrom(rows), intra,
   };
 }
 
@@ -535,6 +637,7 @@ const BUILDERS = {
   subscription: buildSubscriptionInvoice,
   order: buildOrderInvoice,
   manual: buildManualInvoice,
+  renewal: buildRenewalInvoice,
 };
 
 // ── PDF RENDERER ─────────────────────────────────────────────────────────────
@@ -926,7 +1029,7 @@ async function streamInvoice(type, id, res) {
 
 module.exports = {
   streamInvoice,
-  buildBookingInvoice, buildSubscriptionInvoice, buildOrderInvoice, buildManualInvoice,
+  buildBookingInvoice, buildSubscriptionInvoice, buildOrderInvoice, buildManualInvoice, buildRenewalInvoice,
   // Exported for layout/unit testing.
   renderInvoicePDF, buildLineRows, totalsFrom,
 };

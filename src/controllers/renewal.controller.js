@@ -110,7 +110,18 @@ exports.adminList = async (req, res) => {
       order: [['period_start', 'DESC'], ['id', 'DESC']],
       limit: 500,
     });
-    res.json({ success: true, data: rows });
+    const paidIds = rows.filter((r) => r.status === 'paid').map((r) => r.id);
+    const issued = paidIds.length ? await require('../models').IssuedInvoice.findAll({
+      where: { entity_type: 'renewal', entity_id: paidIds }, attributes: ['entity_id', 'invoice_number'],
+    }) : [];
+    const numberOf = Object.fromEntries(issued.map((i) => [i.entity_id, i.invoice_number]));
+    const data = rows.map((r) => ({
+      ...r.toJSON(),
+      prior_period: undefined,
+      invoice_number: numberOf[r.id] || null,
+      invoice_path: r.status === 'paid' ? `/admin/renewals/${r.id}/invoice` : null,
+    }));
+    res.json({ success: true, data });
   } catch (err) { fail(res, 500, err.message); }
 };
 

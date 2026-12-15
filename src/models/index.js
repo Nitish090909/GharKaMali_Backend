@@ -418,7 +418,10 @@ const SubscriptionRenewal = sequelize.define('SubscriptionRenewal', {
   last_error: { type: DataTypes.STRING(255) },
   notice_sent_at: { type: DataTypes.DATE },
   reminder_sent_on: { type: DataTypes.DATEONLY },  // last recharge reminder (one a day)
-  paid_at: { type: DataTypes.DATE }
+  paid_at: { type: DataTypes.DATE },
+  // The subscription's billing fields just BEFORE this renewal overwrote them,
+  // so the earlier period's tax invoice keeps printing what was actually billed.
+  prior_period: { type: DataTypes.JSON }
 }, {
   tableName: 'subscription_renewals',
   indexes: [{ unique: true, fields: ['subscription_id', 'period_start'] }, { fields: ['status'] }]
@@ -1363,7 +1366,7 @@ const InvoiceCounter = sequelize.define('InvoiceCounter', {
 // invoice always returns the SAME number (a tax invoice number must be stable).
 const IssuedInvoice = sequelize.define('IssuedInvoice', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
-  entity_type: { type: DataTypes.ENUM('booking', 'subscription', 'order', 'manual'), allowNull: false },
+  entity_type: { type: DataTypes.ENUM('booking', 'subscription', 'order', 'manual', 'renewal'), allowNull: false },
   entity_id: { type: DataTypes.INTEGER, allowNull: false },
   invoice_number: { type: DataTypes.STRING(40), allowNull: false, unique: true },
   financial_year: { type: DataTypes.STRING(10), allowNull: false },

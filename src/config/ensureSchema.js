@@ -148,6 +148,11 @@ const STATEMENTS = [
 
   // 'dispatched' logs every dispatch-engine lifecycle event (details in meta).
   "ALTER TABLE booking_logs MODIFY COLUMN event_type ENUM('created','assigned','en_route','arrived','otp_sent','otp_accepted','in_progress','completed','cancelled','failed','reassigned','rescheduled','dispatched') NOT NULL",
+
+  // Monthly-plan renewals: each paid renewal gets its own GST invoice number
+  // (ONL series), and keeps the period it replaced for the earlier invoice.
+  "ALTER TABLE issued_invoices MODIFY COLUMN entity_type ENUM('booking','subscription','order','manual','renewal') NOT NULL",
+  'ALTER TABLE subscription_renewals ADD COLUMN prior_period JSON NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);
