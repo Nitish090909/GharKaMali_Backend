@@ -413,3 +413,11 @@ cron.schedule('0 10 * * *', async () => {
     console.log(`[CRON] Renewals: prepared ${r.prepared.created}, attempted ${r.charged.length}, expired ${r.expired.expired}`);
   } catch (err) { console.error('[CRON] Renewal run error:', err.message); }
 }, { timezone: 'Asia/Kolkata' });
+
+// ── Rating appeals past their decision deadline (policy 8.3) — daily 10:30 IST
+cron.schedule('30 10 * * *', async () => {
+  try {
+    const r = await require('./ratingAppeals.service').escalateOverdue();
+    if (r.escalated) console.log(`[CRON] Rating appeals overdue: ${r.escalated} escalated`);
+  } catch (err) { console.error('[CRON] Rating appeal escalation error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });

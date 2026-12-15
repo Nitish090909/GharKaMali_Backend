@@ -153,6 +153,11 @@ const STATEMENTS = [
   // (ONL series), and keeps the period it replaced for the earlier invoice.
   "ALTER TABLE issued_invoices MODIFY COLUMN entity_type ENUM('booking','subscription','order','manual','renewal') NOT NULL",
   'ALTER TABLE subscription_renewals ADD COLUMN prior_period JSON NULL',
+
+  // Rating appeals (policy 8.2/8.3): excluded ratings + month-end rating outcome.
+  // (rating_warnings / rating_appeals tables are created by sync().)
+  'ALTER TABLE bookings ADD COLUMN rating_excluded TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE gardener_statements ADD COLUMN rating_action VARCHAR(12) NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

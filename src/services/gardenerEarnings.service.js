@@ -19,9 +19,10 @@
 // has been active 1 month, and referral_month6 (₹1,500) at 6 months, provided
 // the referred joined within referral_window_months (9) and hasn't exited.
 //
-// Rating deduction at statement time (90-day window, >= min_ratings ratings):
-// avg < low_threshold → deduct_low_pct; avg in [low, warn) for the SECOND
-// consecutive month → deduct_mid_pct; capped at cap_pct of the month's gross.
+// Rating check at statement time (policy 8.1, see ratingAppeals.service): the
+// first month below warn_threshold is a written warning; a deduction
+// (deduct_mid_pct / deduct_low_pct, capped) needs a valid warning AND a second
+// consecutive month below. Gardeners can appeal ratings and deductions (8.3).
 // Every accrual is idempotent (unique gardener+type+source index) so hooks,
 // sweeps and re-runs never double-pay.
 const { Op } = require('sequelize');
@@ -31,6 +32,7 @@ const {
 } = require('../models');
 const { getPolicy } = require('./gardenerPolicy.service');
 const { nowIST } = require('../utils/time');
+const ratings = require('./ratingAppeals.service');
 
 const periodOf = (m) => m.format('YYYY-MM');
 const currentPeriod = () => periodOf(nowIST());
@@ -228,20 +230,7 @@ async function runReferralMilestones() {
   return awarded;
 }
 
-// ─── Rating over the policy window (for statements) ──────────────────────────
-async function ratingWindow(gardenerId, cfg) {
-  const since = nowIST().clone().subtract(cfg.rating.window_days || 90, 'days').toDate();
-  const rows = await Booking.findAll({
-    where: {
-      gardener_id: gardenerId, status: 'completed',
-      rating: { [Op.ne]: null }, rated_at: { [Op.gte]: since }
-    },
-    attributes: ['rating'], raw: true
-  });
-  if (!rows.length) return { avg: null, count: 0 };
-  const avg = rows.reduce((s, r) => s + r.rating, 0) / rows.length;
-  return { avg: Math.round(avg * 100) / 100, count: rows.length };
-}
+// Rating window, warnings and the month-end check live in ratingAppeals.service.
 
 // ─── Monthly statement generation ─────────────────────────────────────────────
 // period 'YYYY-MM' (defaults to the previous IST month). Idempotent per
@@ -292,29 +281,18 @@ async function generateStatements(period) {
       const gross = entries.filter(e => e.amount_paise > 0).reduce((s, e) => s + e.amount_paise, 0);
       let deduction = entries.filter(e => e.amount_paise < 0).reduce((s, e) => s - e.amount_paise, 0);
 
-      // Rating deduction (policy §9): needs enough ratings in the window.
-      const { avg, count } = await ratingWindow(gid, cfg);
-      let ratingDeduction = 0;
-      if (avg != null && count >= (cfg.rating.min_ratings || 10) && gross > 0) {
-        let pct = 0;
-        if (avg < cfg.rating.low_threshold) pct = cfg.rating.deduct_low_pct;
-        else if (avg < cfg.rating.warn_threshold) {
-          const prev = await GardenerStatement.findOne({
-            where: { gardener_id: gid, period: periodOf(require('moment')(p + '-01').subtract(1, 'month')) }
-          });
-          if (prev && prev.rating_avg != null && parseFloat(prev.rating_avg) < cfg.rating.warn_threshold) {
-            pct = cfg.rating.deduct_mid_pct; // second consecutive sub-4.0 month
-          }
-        }
-        pct = Math.min(pct, cfg.rating.cap_pct || pct);
-        if (pct > 0) ratingDeduction = Math.round(gross * pct / 100);
-      }
+      // Rating check (policy 8.1): first month below the threshold is a written
+      // warning only; a deduction needs a valid warning AND a second
+      // consecutive month below. Excluded (appealed) ratings don't count.
+      const assessment = await ratings.assessMonth(gid, p, gross, cfg);
+      const { avg, count } = assessment;
+      const ratingDeduction = assessment.action === 'deduction' ? assessment.amount_paise : 0;
 
       const statement = await GardenerStatement.create({
         gardener_id: gid, period: p, engagement_model: model,
         gross_paise: gross, deduction_paise: deduction + ratingDeduction,
         net_paise: gross - deduction - ratingDeduction,
-        rating_avg: avg, rating_count: count,
+        rating_avg: avg, rating_count: count, rating_action: assessment.action,
         breakdown: Object.fromEntries(
           Object.entries(entries.reduce((acc, e) => {
             acc[e.entry_type] = acc[e.entry_type] || { total_paise: 0, count: 0 };
@@ -333,9 +311,12 @@ async function generateStatements(period) {
           gardener_id: gid, period: p, entry_type: 'rating_deduction',
           amount_paise: -ratingDeduction,
           source_type: 'statement', source_id: statement.id, statement_id: statement.id,
-          notes: `Rating ${avg} over ${count} reviews`, policy_version: cfg.version
+          notes: `Rating ${avg} over ${count} reviews (${assessment.pct}%, 2nd month below ${cfg.rating.warn_threshold})`,
+          meta: { band: assessment.band, pct: assessment.pct }, policy_version: cfg.version
         });
       }
+      try { await ratings.applyAssessment(gid, p, statement, assessment, cfg); }
+      catch (e) { console.error(`[earnings] rating assessment follow-up for ${gid} failed:`, e.message); }
 
       results.created++;
       require('./notification.service').notifyUser(gid, {

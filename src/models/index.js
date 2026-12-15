@@ -257,6 +257,8 @@ const GardenerStatement = sequelize.define('GardenerStatement', {
   net_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   rating_avg: { type: DataTypes.DECIMAL(3, 2) },               // 90-day window at issue time
   rating_count: { type: DataTypes.INTEGER, defaultValue: 0 },
+  // Policy 8.1 outcome of this month's rating check: none | warning | deduction.
+  rating_action: { type: DataTypes.STRING(12) },
   breakdown: { type: DataTypes.JSON },                         // totals per entry_type + counts
   status: { type: DataTypes.ENUM('issued', 'paid'), allowNull: false, defaultValue: 'issued' },
   issued_at: { type: DataTypes.DATE },
@@ -268,6 +270,61 @@ const GardenerStatement = sequelize.define('GardenerStatement', {
   tableName: 'gardener_statements',
   underscored: true,
   indexes: [{ unique: true, fields: ['gardener_id', 'period'], name: 'uniq_gardener_statement_period' }]
+});
+
+// ─── RATING WARNING (policy 8.1 / 8.3) ───────────────────────────────────────
+// Written warning issued at the month-end rating check when the 90-day average
+// first drops below the warn threshold. Valid 90 days; a deduction needs a
+// valid warning AND a second consecutive month below the threshold.
+const RatingWarning = sequelize.define('RatingWarning', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  period: { type: DataTypes.STRING(7), allowNull: false },     // month assessed 'YYYY-MM'
+  statement_id: { type: DataTypes.INTEGER },
+  rating_avg: { type: DataTypes.DECIMAL(3, 2) },
+  rating_count: { type: DataTypes.INTEGER },
+  band: { type: DataTypes.STRING(10) },                        // 'mid' (3.50–3.99) | 'low' (< 3.50)
+  message: { type: DataTypes.STRING(500) },
+  valid_until: { type: DataTypes.DATEONLY, allowNull: false },
+}, {
+  tableName: 'rating_warnings',
+  underscored: true,
+  indexes: [{ unique: true, fields: ['gardener_id', 'period'], name: 'uniq_rating_warning_period' }]
+});
+
+// ─── RATING APPEAL (policy 8.2 / 8.3) ────────────────────────────────────────
+// A gardener disputes one customer rating (→ excluded from the average if
+// upheld) or a month's rating deduction (amount held; refunded if upheld).
+// Filed within appeal_days of the rating / statement; an uninvolved reviewer
+// decides within the same number of days (overdue ones escalate daily).
+const RatingAppeal = sequelize.define('RatingAppeal', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  kind: { type: DataTypes.ENUM('rating', 'deduction'), allowNull: false },
+  booking_id: { type: DataTypes.INTEGER },                     // kind = rating
+  statement_id: { type: DataTypes.INTEGER },                   // kind = deduction
+  category: { type: DataTypes.STRING(20) },                    // abusive | unrelated | incorrect | other
+  reason: { type: DataTypes.TEXT, allowNull: false },
+  amount_paise: { type: DataTypes.INTEGER },                   // held deduction (kind = deduction)
+  rating_value: { type: DataTypes.INTEGER },                   // the disputed rating, frozen
+  status: { type: DataTypes.ENUM('pending', 'upheld', 'rejected'), allowNull: false, defaultValue: 'pending' },
+  due_at: { type: DataTypes.DATE, allowNull: false },
+  reviewer_id: { type: DataTypes.INTEGER },
+  reviewer_name: { type: DataTypes.STRING(100) },
+  decision_reason: { type: DataTypes.TEXT },
+  decided_at: { type: DataTypes.DATE },
+  refund_earning_id: { type: DataTypes.INTEGER },              // upheld deduction → adjustment row
+  escalated_on: { type: DataTypes.DATEONLY },                  // last overdue alert (one a day)
+  history: { type: DataTypes.JSON },                           // [{at, by, action, note}]
+}, {
+  tableName: 'rating_appeals',
+  underscored: true,
+  indexes: [
+    { unique: true, fields: ['kind', 'booking_id'], name: 'uniq_rating_appeal_booking' },
+    { unique: true, fields: ['kind', 'statement_id'], name: 'uniq_rating_appeal_statement' },
+    { fields: ['status'] },
+    { fields: ['gardener_id'] },
+  ]
 });
 
 // ─── GARDENER REFERRAL (₹ bonus at month 1 and month 6, 9-month window) ──────
@@ -504,6 +561,9 @@ const Booking = sequelize.define('Booking', {
   review: { type: DataTypes.TEXT },
   rating_tags: { type: DataTypes.JSON },                 // feedback reason tags (visit report spec §12)
   rated_at: { type: DataTypes.DATE },
+  // Policy 8.2: a rating upheld on appeal as disputed/abusive/unrelated stays on
+  // record but is left out of the gardener's average and deduction checks.
+  rating_excluded: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   // Total customer-requested time-extension on this visit (sum across all addons)
   extra_time_minutes: { type: DataTypes.INTEGER, defaultValue: 0 },
   extra_time_amount: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
@@ -1752,7 +1812,14 @@ ManualInvoice.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
 ManualInvoice.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 ManualInvoice.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subscription' });
 
+RatingAppeal.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
+RatingAppeal.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
+RatingAppeal.belongsTo(GardenerStatement, { foreignKey: 'statement_id', as: 'statement', constraints: false });
+RatingWarning.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
+
 module.exports = {
+  RatingWarning,
+  RatingAppeal,
   SubscriptionRenewal,
   AutopayMandate,
   DispatchOffer,

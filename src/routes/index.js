@@ -2044,6 +2044,14 @@ router.post('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engage
 router.get('/gardener/earnings', authenticate, authorize('gardener'), payoutCtrl.myEarnings);
 router.get('/gardener/statements', authenticate, authorize('gardener'), payoutCtrl.myStatements);
 router.get('/gardener/statements/:id', authenticate, authorize('gardener'), payoutCtrl.myStatementDetail);
+// Rating warnings & appeals (policy 8.1–8.3)
+const ratingAppealCtrl = require('../controllers/ratingAppeal.controller');
+router.get('/gardener/ratings', authenticate, authorize('gardener'), ratingAppealCtrl.myRatings);
+router.post('/gardener/rating-appeals', authenticate, authorize('gardener'), ratingAppealCtrl.fileAppeal);
+router.get('/admin/rating-appeals', authenticate, authorize('admin'), ratingAppealCtrl.adminList);
+router.get('/admin/rating-appeals/:id', authenticate, authorize('admin'), ratingAppealCtrl.adminDetail);
+router.post('/admin/rating-appeals/:id/decide', authenticate, authorize('admin'), ratingAppealCtrl.decide);
+router.get('/admin/rating-warnings', authenticate, authorize('admin'), ratingAppealCtrl.adminWarnings);
 router.get('/admin/payouts/statements', authenticate, authorize('admin'), payoutCtrl.listStatements);
 router.post('/admin/payouts/generate', authenticate, authorize('admin'), payoutCtrl.generate);
 router.patch('/admin/payouts/statements/:id/pay', authenticate, authorize('admin'), payoutCtrl.markPaid);

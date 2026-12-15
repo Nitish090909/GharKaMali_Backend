@@ -999,11 +999,9 @@ exports.rateBooking = async (req, res) => {
       }).catch(() => {});
     }
 
-    // Update gardener rating
+    // Update gardener rating (ratings excluded on appeal don't count — policy 8.2)
     if (booking.gardener_id) {
-      const allBookings = await Booking.findAll({ where: { gardener_id: booking.gardener_id, rating: { [Op.not]: null } } });
-      const avgRating = allBookings.reduce((sum, b) => sum + b.rating, 0) / allBookings.length;
-      await GardenerProfile.update({ rating: avgRating.toFixed(2) }, { where: { user_id: booking.gardener_id } });
+      await require('../services/ratingAppeals.service').recomputeProfileRating(booking.gardener_id);
     }
 
     res.json({ success: true, message: 'Rating submitted', data: booking });
