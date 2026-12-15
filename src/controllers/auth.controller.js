@@ -163,9 +163,28 @@ function pruneFailedLogins(now) {
   }
 }
 
+// Every panel login attempt — success or failure — goes to audit_logs
+// (module 'auth'): the login history the requirement doc asks for, and the
+// persistent record behind the in-memory lockout below.
+function logLogin(req, { user, phone, outcome, reason, code }) {
+  const audit = require('../services/audit.service');
+  return audit.write({
+    actor_id: user ? user.id : null,
+    actor_name: user ? user.name : null,
+    actor_role: user ? user.role : null,
+    method: 'POST', path: '/auth/admin-login', module: 'auth',
+    action: outcome === 'success' ? 'login' : 'login_failed',
+    body: { phone: String(phone || '').slice(0, 20), ...(reason ? { reason } : {}) },
+    ip: clientIp(req), user_agent: req.headers['user-agent'] || null,
+    entity_type: 'users', entity_id: user ? user.id : null,
+    status_code: code, outcome,
+  });
+}
+
 exports.adminLogin = async (req, res) => {
   try {
     const { phone, password } = req.body;
+    const totpCode = req.body.totp || req.body.otp_code || req.body.code;
     const ip = clientIp(req);
     const key = failedLoginKey(phone, ip);
     const now = Date.now();
@@ -174,10 +193,12 @@ exports.adminLogin = async (req, res) => {
     // Already locked out for this window?
     const entry = failedAdminLogins.get(key);
     if (entry && entry.count >= FAILED_LOGIN_BLOCK_AT) {
+      await logLogin(req, { phone, outcome: 'rejected', reason: 'locked_out', code: 429 });
       return res.status(429).json({ success: false, message: 'Too many attempts, try again in 15 minutes' });
     }
 
-    const recordFailure = async () => {
+    const recordFailure = async (user, reason, code = 401) => {
+      await logLogin(req, { user, phone, outcome: 'failed', reason, code });
       const e = failedAdminLogins.get(key) || { count: 0, firstAt: now, alerted: false };
       e.count += 1;
       failedAdminLogins.set(key, e);
@@ -197,32 +218,97 @@ exports.adminLogin = async (req, res) => {
       }
     };
 
-    const user = await User.findOne({ where: { phone, role: { [Op.in]: ['admin', 'supervisor', 'accounts', 'sales', 'business', 'hr'] } } });
+    // Any staff role (built-in or custom panel role) — never customers/gardeners.
+    const user = await User.findOne({ where: { phone, role: { [Op.notIn]: ['customer', 'gardener'] } } });
     if (!user) {
-      await recordFailure();
+      await recordFailure(null, 'unknown_account');
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
+    // An invited account has no password until the invite link is used.
+    const isMatch = user.password ? await bcrypt.compare(String(password || ''), user.password) : false;
     if (!isMatch) {
-      await recordFailure();
+      await recordFailure(user, user.password ? 'bad_password' : 'no_password_set');
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 
-    if (!user.is_active) return res.status(401).json({ success: false, message: 'Account is deactivated' });
+    if (!user.is_active) {
+      await logLogin(req, { user, phone, outcome: 'rejected', reason: 'deactivated', code: 401 });
+      return res.status(401).json({ success: false, message: 'Account is deactivated' });
+    }
+    if (user.suspended_at) {
+      await logLogin(req, { user, phone, outcome: 'rejected', reason: 'suspended', code: 401 });
+      return res.status(401).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: 'Account is suspended — contact the Super Admin' });
+    }
+
+    // Two-factor: once enrolled, the authenticator code is required.
+    if (user.totp_enabled) {
+      if (!totpCode) {
+        await logLogin(req, { user, phone, outcome: 'rejected', reason: 'totp_required', code: 401 });
+        return res.status(401).json({ success: false, code: 'TOTP_REQUIRED', requires_2fa: true, message: 'Enter the 6-digit code from your authenticator app' });
+      }
+      const totp = require('../services/totp.service');
+      const secret = totp.decryptSecret(user.totp_secret);
+      if (!secret || !totp.verify(secret, totpCode)) {
+        await recordFailure(user, 'bad_totp');
+        return res.status(401).json({ success: false, code: 'TOTP_INVALID', requires_2fa: true, message: 'Invalid authenticator code' });
+      }
+    }
 
     failedAdminLogins.delete(key); // consecutive-failure counter resets on success
 
     await user.update({ last_login: new Date() });
+    await logLogin(req, { user, phone, outcome: 'success', code: 200 });
     const token = generateToken(user);
     const userData = user.toJSON();
-    delete userData.password;
+    delete userData.password; delete userData.otp; delete userData.totp_secret; delete userData.invite_token_hash;
 
     res.json({ success: true, message: 'Login successful', data: { token, user: userData } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
+
+// ── Invite flow: the invitee sets their own password from a one-time link ────
+// GET  /auth/invite/:token            → { name, phone, role } if the link is valid
+// POST /auth/accept-invite { token, password } → sets the password, consumes the link
+const hashToken = (t) => require('crypto').createHash('sha256').update(String(t || '')).digest('hex');
+async function inviteeFor(token) {
+  if (!token || String(token).length < 20) return null;
+  const user = await User.findOne({ where: { invite_token_hash: hashToken(token) } });
+  if (!user || !user.invite_expires_at || new Date(user.invite_expires_at) < new Date()) return null;
+  return user;
+}
+exports.MIN_PANEL_PASSWORD = 8;
+exports.inviteInfo = async (req, res) => {
+  try {
+    const user = await inviteeFor(req.params.token);
+    if (!user) return res.status(404).json({ success: false, message: 'This invite link is invalid or has expired. Ask the Super Admin for a new one.' });
+    res.json({ success: true, data: { name: user.name, phone: user.phone, role: user.role, expires_at: user.invite_expires_at } });
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};
+exports.acceptInvite = async (req, res) => {
+  try {
+    const { token, password } = req.body || {};
+    const user = await inviteeFor(token);
+    if (!user) return res.status(404).json({ success: false, message: 'This invite link is invalid or has expired. Ask the Super Admin for a new one.' });
+    if (!password || String(password).length < exports.MIN_PANEL_PASSWORD || String(password).length > 128) {
+      return res.status(400).json({ success: false, message: `Password must be ${exports.MIN_PANEL_PASSWORD}–128 characters` });
+    }
+    await user.update({
+      password: await bcrypt.hash(String(password), 10),
+      invite_token_hash: null, invite_expires_at: null,
+      password_changed_at: new Date(), token_version: (user.token_version || 0) + 1,
+    });
+    await require('../services/audit.service').write({
+      actor_id: user.id, actor_name: user.name, actor_role: user.role, method: 'POST', path: '/auth/accept-invite',
+      module: 'auth', action: 'invite_accepted', entity_type: 'users', entity_id: user.id, status_code: 200, outcome: 'success',
+      ip: clientIp(req), user_agent: req.headers['user-agent'] || null,
+    });
+    res.json({ success: true, message: 'Password set. You can now sign in to the admin panel.' });
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};
+exports.hashToken = hashToken;
 
 // Gardener register
 exports.gardenerRegister = async (req, res) => {
@@ -272,7 +358,7 @@ exports.getProfile = async (req, res) => {
       try { await require('../services/wallet.service').syncBalanceCache(req.user.id); } catch (_) { /* display-only */ }
     }
     const user = await User.findByPk(req.user.id, {
-      attributes: { exclude: ['password', 'otp', 'otp_expires_at'] },
+      attributes: { exclude: ['password', 'otp', 'otp_expires_at', 'totp_secret', 'invite_token_hash'] },
       include: [
         ...(req.user.role === 'gardener' ? [{ model: GardenerProfile, as: 'gardenerProfile' }] : []),
         { model: Geofence, as: 'geofence' },

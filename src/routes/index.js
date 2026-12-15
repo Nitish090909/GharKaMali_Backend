@@ -19,9 +19,25 @@ const visitReportCtrl = require('../controllers/visitReport.controller');
 const assetCtrl = require('../controllers/asset.controller');
 const fieldCtrl = require('../controllers/field.controller');
 
+// ── Audit trail + sensitive-field masking (all routes) ───────────────────────
+// auditOnFinish writes one audit_logs row per staff write/export AFTER the
+// handler finishes (outcome, entity, before/after). maskSensitive masks
+// gardener bank/ID/salary fields in JSON responses for staff without the
+// staff_sensitive / payroll permission. Both are no-ops for customers and
+// gardeners.
+const audit = require('../services/audit.service');
+const scope = require('../services/scope.service');
+const approvals = require('../services/approval.service');
+router.use(audit.auditOnFinish);
+router.use(scope.maskSensitive);
+
 // Private uploads (ID proofs, KYC documents) — short-lived signed links only.
 router.get('/files/:cat/:name', require('../services/privateFiles.service').serve);
 const { dateRangeWhere } = require('../utils/dateRange');
+
+// Browser-runnable maintenance tools (/admin/maintenance/*) authenticate with
+// ?key=. Set MAINTENANCE_KEY in the environment to replace the old shared key.
+const maintenanceKeyOk = (req) => req.query.key === (process.env.MAINTENANCE_KEY || 'gharkamali');
 
 // ── RBAC: central permission guard + audit for the WHOLE admin panel ─────────
 // Runs before every /admin route. Enforces the module matrix for the panel
@@ -35,6 +51,10 @@ router.use('/admin', (req, res, next) => {
   if (req.path.startsWith('/maintenance')) return next();
   authenticate(req, res, () => rbac.guard(req, res, next));
 });
+
+// Panel security endpoints: own password / 2FA / login history, invites,
+// suspension, custom roles, export audit, approvals, expenses.
+router.use(require('./security.routes'));
 
 // Effective permissions for the logged-in staff member (drives the dashboard
 // menu + landing page). Any staff role may call it.
@@ -69,11 +89,16 @@ router.get('/admin/rbac/config', authorize('admin'), async (req, res) => {
         matrix: await rbac.getMatrix(),
         defaults: rbac.DEFAULT_MATRIX,
         catalog: rbac.MODULES.map(({ key, label }) => ({ key, label })),
+        // view/create/edit/delete/approve/export + legacy 'manage' (= all writes).
         actions: rbac.ACTIONS,
+        write_actions: rbac.WRITE_ACTIONS,
         // Business managers have fixed Super-Admin parity (minus accounts &
-        // roles) — the editable matrix no longer applies to them.
+        // roles) — the editable matrix no longer applies to them. Custom
+        // roles (panel_roles) are appended.
         roles: rbac.PANEL_ROLES.filter((r) => r !== 'business'),
+        custom_roles: rbac.CUSTOM_ROLES,
         admin_only_modules: rbac.ADMIN_ONLY_MODULES,
+        supervisor_modules: rbac.SUPERVISOR_MODULES,
       },
     });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
@@ -90,12 +115,23 @@ router.get('/admin/panel-users', authorize('admin'), async (req, res) => {
   try {
     const { User } = require('../models');
     const { Op } = require('sequelize');
+    await rbac.getMatrix(); // refresh custom roles
     const users = await User.findAll({
       where: { role: { [Op.in]: rbac.STAFF_ROLES } },
-      attributes: ['id', 'name', 'phone', 'email', 'role', 'is_active', 'permissions', 'last_login'],
+      attributes: ['id', 'name', 'phone', 'email', 'role', 'is_active', 'permissions', 'last_login',
+        'suspended_at', 'suspended_reason', 'totp_enabled', 'invite_expires_at', 'password_changed_at', 'password'],
       order: [['role', 'ASC'], ['name', 'ASC']],
     });
-    res.json({ success: true, data: users });
+    // account_status: active | suspended | inactive | invited (no password yet).
+    res.json({
+      success: true,
+      data: users.map((u) => {
+        const d = u.toJSON();
+        d.account_status = !d.is_active ? 'inactive' : d.suspended_at ? 'suspended' : (!d.password && d.invite_expires_at) ? 'invited' : 'active';
+        delete d.password;
+        return d;
+      }),
+    });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 router.post('/admin/panel-users', authorize('admin'), superAdminOnly, async (req, res) => {
@@ -103,11 +139,12 @@ router.post('/admin/panel-users', authorize('admin'), superAdminOnly, async (req
     const { User } = require('../models');
     const bcrypt = require('bcryptjs');
     const { name, phone, email, password, role } = req.body || {};
+    await rbac.getMatrix(); // refresh custom roles
     const assignable = ['supervisor', ...rbac.PANEL_ROLES, 'admin'];
     if (!assignable.includes(role)) return res.status(400).json({ success: false, message: `role must be one of ${assignable.join(', ')}` });
     if (!name || !String(name).trim()) return res.status(400).json({ success: false, message: 'Name is required' });
     if (!/^\d{10}$/.test(String(phone || ''))) return res.status(400).json({ success: false, message: 'Phone must be a 10-digit mobile number (it is the login ID)' });
-    if (!password || String(password).length < 6) return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    if (!password || String(password).length < 8) return res.status(400).json({ success: false, message: 'Password must be at least 8 characters (or use POST /admin/panel-users/invite to let them set it)' });
     const clash = await User.findOne({ where: { phone: String(phone) } });
     if (clash) return res.status(409).json({ success: false, message: `That phone number already belongs to ${clash.name || 'another account'} (${clash.role})` });
     const user = await User.create({
@@ -130,24 +167,33 @@ router.patch('/admin/panel-users/:id', authorize('admin'), superAdminOnly, async
     if (!user) return res.status(404).json({ success: false, message: 'Staff account not found' });
     const { is_active, role, password, permissions, name, email } = req.body || {};
     const patch = {};
+    let revoke = false; // sign the account out everywhere
     if (is_active !== undefined) {
       if (user.id === req.user.id && is_active === false) {
         return res.status(400).json({ success: false, message: 'You cannot deactivate your own account' });
       }
       patch.is_active = !!is_active; // deactivated accounts cannot log in; history stays attributable
+      if (!patch.is_active) revoke = true;
     }
     if (role !== undefined) {
+      await rbac.getMatrix(); // refresh custom roles
       const assignable = ['supervisor', ...rbac.PANEL_ROLES, 'admin'];
       if (!assignable.includes(role)) return res.status(400).json({ success: false, message: `role must be one of ${assignable.join(', ')}` });
       if (user.id === req.user.id && role !== 'admin') {
         return res.status(400).json({ success: false, message: 'You cannot remove your own Super Admin role' });
       }
+      if (role !== user.role) revoke = true;
       patch.role = role;
     }
     if (password !== undefined && password !== '') {
-      if (String(password).length < 6) return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+      // Admin-initiated reset (kept). Min 8; signs the account out everywhere.
+      if (String(password).length < 8) return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
       patch.password = await bcrypt.hash(String(password), 10);
+      patch.password_changed_at = new Date();
+      patch.invite_token_hash = null; patch.invite_expires_at = null;
+      revoke = true;
     }
+    if (revoke) patch.token_version = (user.token_version || 0) + 1;
     if (permissions !== undefined) {
       // { "module:action": true|false } — validated loosely; unknown keys ignored by the checker.
       patch.permissions = permissions && typeof permissions === 'object' ? permissions : null;
@@ -155,18 +201,29 @@ router.patch('/admin/panel-users/:id', authorize('admin'), superAdminOnly, async
     if (name !== undefined && String(name).trim()) patch.name = String(name).trim().slice(0, 100);
     if (email !== undefined) patch.email = email ? String(email).trim().slice(0, 100) : null;
     await user.update(patch);
-    const data = user.toJSON(); delete data.password; delete data.otp;
+    const data = user.toJSON();
+    for (const k of ['password', 'otp', 'totp_secret', 'invite_token_hash']) delete data[k];
     res.json({ success: true, data });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
 // ── Audit logs (Super Admin only; append-only, no edit/delete routes) ────────
+// Filters: module, actor_id, action, outcome, entity_type, entity_id, from, to.
+// Login history = ?module=auth.
 router.get('/admin/audit-logs', authorize('admin'), async (req, res) => {
   try {
     const { AuditLog } = require('../models');
+    const { Op } = require('sequelize');
     const where = {};
     if (req.query.module) where.module = String(req.query.module);
     if (req.query.actor_id) where.actor_id = parseInt(req.query.actor_id) || 0;
+    for (const k of ['action', 'outcome', 'entity_type', 'entity_id']) if (req.query[k]) where[k] = String(req.query[k]);
+    if (req.query.from || req.query.to) {
+      where.createdAt = {
+        ...(req.query.from ? { [Op.gte]: new Date(`${req.query.from}T00:00:00+05:30`) } : {}),
+        ...(req.query.to ? { [Op.lte]: new Date(`${req.query.to}T23:59:59+05:30`) } : {}),
+      };
+    }
     const logs = await AuditLog.findAll({ where, order: [['id', 'DESC']], limit: Math.min(parseInt(req.query.limit) || 200, 500) });
     res.json({ success: true, data: logs });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
@@ -176,6 +233,7 @@ router.get('/admin/audit-logs', authorize('admin'), async (req, res) => {
 router.post('/auth/send-otp',       validate(V.auth.sendOtp),       authCtrl.sendOtp);
 router.post('/auth/verify-otp',     validate(V.auth.verifyOtp),     authCtrl.verifyOtp);
 router.post('/auth/admin-login',    validate(V.auth.adminLogin),    authCtrl.adminLogin);
+// (Invite links: GET /auth/invite/:token, POST /auth/accept-invite — routes/security.routes.js)
 router.post('/auth/gardener-login', validate(V.auth.gardenerLogin), authCtrl.gardenerLogin);
 router.post('/auth/gardener-register',
   uploadIdProof.fields([{ name: 'profile_image', maxCount: 1 }, { name: 'id_proof', maxCount: 1 }]),
@@ -545,8 +603,9 @@ router.get('/supervisor/complaints', authenticate, authorize('supervisor'), supe
 // ── ADMIN ─────────────────────────────────────────────────────────────────────
 router.get('/admin/dashboard', authenticate, authorize('admin'), adminCtrl.getDashboard);
 router.get('/admin/analytics', authenticate, authorize('admin'), adminCtrl.getAnalytics);
-router.get('/admin/analytics/zone-orders', authenticate, authorize('admin', 'supervisor'), adminCtrl.getZoneOrders);
+router.get('/admin/analytics/zone-orders', authenticate, authorize('admin'), adminCtrl.getZoneOrders);
 
+// Supervisors: own team only (controller scopes via services/scope.service).
 router.get('/admin/gardeners', authenticate, authorize('admin', 'supervisor'), adminCtrl.getGardeners);
 router.put('/admin/gardeners/:id', authenticate, authorize('admin'), adminCtrl.updateGardener);
 router.post('/admin/gardeners/approve', authenticate, authorize('admin'), adminCtrl.approveGardener);
@@ -576,7 +635,7 @@ router.patch('/admin/plans/:id/active', authenticate, authorize('admin'), adminC
 router.delete('/admin/plans/:id', authenticate, authorize('admin'), adminCtrl.deletePlan);
 
 router.get('/admin/bookings', authenticate, authorize('admin', 'supervisor'), adminCtrl.getAllBookings);
-router.get('/admin/bookings/:id', authenticate, authorize('admin', 'supervisor'), bookingCtrl.getBookingDetail);
+router.get('/admin/bookings/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking'), bookingCtrl.getBookingDetail);
 router.get('/admin/subscriptions', authenticate, authorize('admin'), subscriptionCtrl.getAllSubscriptions);
 router.get('/admin/customers', authenticate, authorize('admin'), adminCtrl.getCustomers);
 
@@ -591,17 +650,21 @@ const invoiceHandler = (type) => async (req, res) => {
     else res.end();
   }
 };
-router.get('/admin/bookings/:id/invoice', authenticate, authorize('admin', 'supervisor'), invoiceHandler('booking'));
+// Tax invoices are finance documents: not for supervisors (Operations).
+router.get('/admin/bookings/:id/invoice', authenticate, authorize('admin'), invoiceHandler('booking'));
 router.get('/admin/subscriptions/:id/invoice', authenticate, authorize('admin'), invoiceHandler('subscription'));
-router.get('/admin/shop/orders/:id/invoice', authenticate, authorize('admin', 'supervisor'), invoiceHandler('order'));
+router.get('/admin/shop/orders/:id/invoice', authenticate, authorize('admin'), invoiceHandler('order'));
 router.get('/admin/renewals/:id/invoice', authenticate, authorize('admin'), invoiceHandler('renewal'));
 
 // ── MANUAL INVOICE / BOOKING (admin-created, for offline customers) ─────────────
 const manualInvoiceCtrl = require('../controllers/manualInvoice.controller');
-router.post('/admin/manual-invoice', authenticate, authorize('admin', 'supervisor'), manualInvoiceCtrl.createManualInvoice);
-router.get('/admin/manual-invoices', authenticate, authorize('admin', 'supervisor'), manualInvoiceCtrl.listManualInvoices);
-router.get('/admin/manual-invoices/:id/invoice', authenticate, authorize('admin', 'supervisor'), invoiceHandler('manual'));
-router.delete('/admin/manual-invoices/:id', authenticate, authorize('admin'), manualInvoiceCtrl.deleteManualInvoice);
+router.post('/admin/manual-invoice', authenticate, authorize('admin'), manualInvoiceCtrl.createManualInvoice);
+router.get('/admin/manual-invoices', authenticate, authorize('admin'), manualInvoiceCtrl.listManualInvoices);
+router.get('/admin/manual-invoices/:id/invoice', authenticate, authorize('admin'), invoiceHandler('manual'));
+// Invoices are never deleted: DELETE now VOIDS (reason required, number kept,
+// excluded from totals). POST …/void is the explicit form of the same action.
+router.delete('/admin/manual-invoices/:id', authenticate, authorize('admin'), manualInvoiceCtrl.voidManualInvoice);
+router.post('/admin/manual-invoices/:id/void', authenticate, authorize('admin'), manualInvoiceCtrl.voidManualInvoice);
 router.patch('/admin/manual-invoices/:id', authenticate, authorize('admin'), manualInvoiceCtrl.updateManualInvoice);
 
 // ── CUSTOMER-FACING INVOICES ────────────────────────────────────────────────────
@@ -635,7 +698,7 @@ router.get('/admin/rewards', authenticate, authorize('admin'), adminCtrl.getRewa
 router.post('/admin/price-hike', authenticate, authorize('admin'), validate(V.admin.priceHike), adminCtrl.triggerPriceHike);
 
 // ── ADMIN GARDENER GEOFENCE ASSIGNMENT ─────────────────────────────────────────
-router.get('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), async (req, res) => {
   try {
     const { GardenerZone, Geofence } = require('../models');
     const zones = await GardenerZone.findAll({
@@ -648,7 +711,7 @@ router.get('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'super
   }
 });
 
-router.post('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.post('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), async (req, res) => {
   try {
     const { GardenerZone } = require('../models');
     const { geofence_ids } = req.body;
@@ -662,7 +725,7 @@ router.post('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supe
   }
 });
 
-router.delete('/admin/gardeners/:id/zones/:geofence_id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.delete('/admin/gardeners/:id/zones/:geofence_id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), async (req, res) => {
   try {
     const { GardenerZone } = require('../models');
     await GardenerZone.destroy({ where: { gardener_id: req.params.id, geofence_id: req.params.geofence_id } });
@@ -814,10 +877,11 @@ router.get('/admin/coupons', authenticate, authorize('admin'), async (req, res) 
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
-router.post('/admin/coupons', authenticate, authorize('admin'), validate(V.coupon.save), async (req, res) => {
+async function createCoupon(req, res) {
   try {
     const { Coupon } = require('../models');
-    const payload = { ...req.body, code: String(req.body.code).trim().toUpperCase(), updated_by: req.user.id };
+    const body = { ...req.body }; delete body.approval_reason;
+    const payload = { ...body, code: String(body.code).trim().toUpperCase(), updated_by: req.user.id };
     const coupon = await Coupon.create(payload);
     res.status(201).json({ success: true, data: coupon });
   } catch (err) {
@@ -826,7 +890,18 @@ router.post('/admin/coupons', authenticate, authorize('admin'), validate(V.coupo
     }
     res.status(500).json({ success: false, message: err.message });
   }
-});
+}
+// Maker-checker: a percentage coupon at/above approval_thresholds.coupon_percent
+// becomes a pending approval (202) instead of being created.
+approvals.register('coupon', { module: 'pricing', handler: createCoupon });
+router.post('/admin/coupons', authenticate, authorize('admin'), validate(V.coupon.save),
+  approvals.gate('coupon', {
+    module: 'pricing', thresholdKey: 'coupon_percent',
+    measure: (req) => (req.body.discount_type || 'percentage') === 'percentage'
+      ? { percent: Number(req.body.discount_value) || 0, summary: `Coupon ${String(req.body.code || '').toUpperCase()} — ${Number(req.body.discount_value) || 0}% off` }
+      : null,
+  }),
+  createCoupon);
 
 router.put('/admin/coupons/:id', authenticate, authorize('admin'), validate(V.coupon.save), async (req, res) => {
   try {
@@ -887,6 +962,7 @@ router.post('/admin/shop/products', authenticate, authorize('admin'), uploadShop
 router.put('/admin/shop/products/:id', authenticate, authorize('admin'), uploadShop.single('image'), validate(V.product.create), adminCtrl.updateProduct);
 router.delete('/admin/shop/products/:id', authenticate, authorize('admin'), adminCtrl.deleteProduct);
 
+// Supervisors keep shop-order delivery ops (list/status/tracking), not invoices.
 router.get('/admin/shop/orders', authenticate, authorize('admin', 'supervisor'), adminCtrl.getAdminOrders);
 router.put('/admin/shop/orders/:id/status', authenticate, authorize('admin', 'supervisor'), validate(V.order.updateStatus), adminCtrl.updateOrderStatus);
 
@@ -916,7 +992,7 @@ router.delete('/admin/taglines/:id', authenticate, authorize('admin'), taglineCt
 //   ...?key=gharkamali           -> DRY RUN: returns the full old->new plan, writes NOTHING
 //   ...?key=gharkamali&apply=1   -> applies the renumbering in one transaction
 router.get('/admin/maintenance/renumber-invoices', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { renumberInvoices } = require('../utils/renumberInvoices');
     const result = await renumberInvoices({ apply: req.query.apply === '1' });
@@ -945,12 +1021,12 @@ router.post('/visits/:booking_id/tips', authenticate, authorize('customer'), tip
 router.get('/gardeners/me/tips/summary', authenticate, authorize('gardener'), tipCtrl.myTipSummary);
 router.get('/gardeners/me/tips', authenticate, authorize('gardener'), tipCtrl.myTips);
 router.get('/gardeners/me/payouts', authenticate, authorize('gardener'), tipCtrl.myPayouts);
-// Admin tip management (supervisor = operational view; payouts/corrections = admin)
-router.get('/admin/tips/summary', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminSummary);
+// Admin tip management — money: not for supervisors (Operations).
+router.get('/admin/tips/summary', authenticate, authorize('admin'), tipCtrl.adminSummary);
 router.get('/admin/tips/config', authenticate, authorize('admin'), tipCtrl.getConfig);
 router.put('/admin/tips/config', authenticate, authorize('admin'), tipCtrl.saveConfig);
-router.get('/admin/tips', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminListTips);
-router.get('/admin/tips/:id', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminTipDetail);
+router.get('/admin/tips', authenticate, authorize('admin'), tipCtrl.adminListTips);
+router.get('/admin/tips/:id', authenticate, authorize('admin'), tipCtrl.adminTipDetail);
 // Refund (decision 9b: only before payout) — real Razorpay refund. /reverse
 // is kept as an alias for older admin builds; both go through the refund path.
 router.post('/admin/tips/:id/refund', authenticate, authorize('admin'), tipCtrl.adminRefundTip);
@@ -959,9 +1035,20 @@ router.post('/admin/tips/:id/reverse', authenticate, authorize('admin'), tipCtrl
 // exports, so panel roles need analytics:export (accounts/business have it).
 router.get('/admin/reports/tips', authenticate, authorize('admin'), tipCtrl.adminTipReport);
 router.get('/admin/reports/tips/export', authenticate, authorize('admin'), tipCtrl.adminTipExport);
-router.get('/admin/payouts', authenticate, authorize('admin', 'supervisor'), tipCtrl.adminListPayouts);
+router.get('/admin/payouts', authenticate, authorize('admin'), tipCtrl.adminListPayouts);
 router.post('/admin/payouts', authenticate, authorize('admin'), tipCtrl.adminCreatePayout);
-router.post('/admin/payouts/:id/approve', authenticate, authorize('admin'), tipCtrl.adminApprovePayout);
+// Maker-checker: whoever created a tip payout draft can never approve it.
+const notOwnTipPayout = async (req, res, next) => {
+  try {
+    const { TipPayout } = require('../models');
+    const p = await TipPayout.findByPk(req.params.id, { attributes: ['id', 'initiated_by'] });
+    if (p && Number(p.initiated_by) === Number(req.user.id)) {
+      return res.status(403).json({ success: false, code: 'SELF_APPROVAL', message: 'You created this payout — a different team member must approve it' });
+    }
+    next();
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};
+router.post('/admin/payouts/:id/approve', authenticate, authorize('admin'), notOwnTipPayout, tipCtrl.adminApprovePayout);
 router.post('/admin/payouts/:id/confirm-paid', authenticate, authorize('admin'), tipCtrl.adminConfirmPayoutPaid);
 router.post('/admin/payouts/:id/cancel', authenticate, authorize('admin'), tipCtrl.adminCancelPayout);
 router.post('/admin/payouts/:id/fail', authenticate, authorize('admin'), tipCtrl.adminFailPayout);
@@ -970,10 +1057,18 @@ router.post('/admin/payouts/:id/fail', authenticate, authorize('admin'), tipCtrl
 const walletCtrl = require('../controllers/wallet.controller');
 router.get('/wallet/offers', walletCtrl.getOffers); // public: cashback tiers for banners
 router.get('/wallet', authenticate, authorize('customer'), walletCtrl.getMyWallet);
-router.get('/admin/wallet/summary', authenticate, authorize('admin', 'supervisor'), walletCtrl.adminSummary);
+router.get('/admin/wallet/summary', authenticate, authorize('admin'), walletCtrl.adminSummary);
 router.get('/admin/wallet/config', authenticate, authorize('admin'), walletCtrl.adminGetConfig);
 router.put('/admin/wallet/config', authenticate, authorize('admin'), walletCtrl.adminSaveConfig);
-router.post('/admin/wallet/credit', authenticate, authorize('admin'), walletCtrl.adminCredit);
+// Maker-checker: credits at/above approval_thresholds.wallet_credit_paise wait
+// for a different approver (202 + approval_id), then run unchanged.
+approvals.register('wallet_credit', { module: 'wallet', handler: walletCtrl.adminCredit });
+router.post('/admin/wallet/credit', authenticate, authorize('admin'),
+  approvals.gate('wallet_credit', {
+    module: 'wallet', thresholdKey: 'wallet_credit_paise',
+    measure: (req) => ({ amount_paise: Math.round(Number(req.body.amount) * 100) || 0, summary: `Wallet credit ₹${Number(req.body.amount) || 0} to customer #${parseInt(req.body.user_id) || '?'}` }),
+  }),
+  walletCtrl.adminCredit);
 
 // ── ONE-TIME SERVICE PRICING (Word spec, Nov 2026) ───────────────────────────
 // Zone base price covers the first 10 plants; each quantity interval adds its
@@ -1002,7 +1097,7 @@ router.delete('/admin/surcharges/:id', authenticate, authorize('admin'), pricing
 //   ...?key=gharkamali           -> DRY RUN: shows what would be deleted
 //   ...?key=gharkamali&apply=1   -> actually wipes, in one transaction
 router.get('/admin/maintenance/purge-manual-invoices', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { ManualInvoice, IssuedInvoice, InvoiceCounter, sequelize } = require('../models');
     const invoices = await ManualInvoice.findAll({
@@ -1037,7 +1132,7 @@ router.get('/admin/maintenance/purge-manual-invoices', async (req, res) => {
 //   ...?key=gharkamali           -> DRY RUN: shows every old -> new mapping
 //   ...?key=gharkamali&apply=1   -> rewrites the numbers in one transaction
 router.get('/admin/maintenance/reformat-invoice-numbers', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { IssuedInvoice, sequelize } = require('../models');
     const { formatInvoiceNumberFromParts } = require('../config/invoice.config');
@@ -1068,7 +1163,7 @@ router.get('/admin/maintenance/reformat-invoice-numbers', async (req, res) => {
 });
 
 router.get('/admin/maintenance/sync-db', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { sequelize } = require('../models');
 
@@ -1216,13 +1311,13 @@ router.post('/payments/reschedule', authenticate, validate(V.booking.reschedule)
 router.get('/payments/check-serviceability', paymentCtrl.checkServiceability);
 // Transaction Audit downloads: a payment RECEIPT (acknowledgment of money
 // received) and the tax INVOICE of whatever entity the payment paid for.
-router.get('/admin/payments/:id/receipt', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/payments/:id/receipt', authenticate, authorize('admin'), async (req, res) => {
   try {
     const { streamPaymentReceipt } = require('../services/receipt.service');
     await streamPaymentReceipt(req.params.id, res);
   } catch (err) { if (!res.headersSent) res.status(500).json({ success: false, message: err.message }); }
 });
-router.get('/admin/payments/:id/invoice', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/payments/:id/invoice', authenticate, authorize('admin'), async (req, res) => {
   try {
     const { Payment } = require('../models');
     const { resolvePaymentInvoiceTarget } = require('../services/receipt.service');
@@ -1361,14 +1456,15 @@ router.get('/complaints/my', authenticate, authorize('customer'), complaintCtrl.
 router.get('/complaints/stats', authenticate, authorize('admin', 'supervisor'), complaintCtrl.getComplaintStats);
 router.get('/complaints', authenticate, authorize('admin', 'supervisor'), complaintCtrl.getAllComplaints);
 
-// Detail (any authed user — handler enforces ownership for customers)
-router.get('/complaints/:id', authenticate, complaintCtrl.getComplaintDetail);
+// Detail (any authed user — handler enforces ownership for customers;
+// supervisors only for tickets assigned to them or about their team)
+router.get('/complaints/:id', authenticate, scope.guardEntity('complaint'), complaintCtrl.getComplaintDetail);
 
 // Comments / attachments (any authed; handler enforces ownership)
-router.post('/complaints/:id/comments', authenticate, uploadComplaint.array('attachments', 5), validate(V.complaint.comment), complaintCtrl.addComment);
+router.post('/complaints/:id/comments', authenticate, scope.guardEntity('complaint'), uploadComplaint.array('attachments', 5), validate(V.complaint.comment), complaintCtrl.addComment);
 
-// Update (staff)
-router.put('/complaints/:id', authenticate, authorize('admin', 'supervisor'), validate(V.complaint.update), complaintCtrl.updateComplaint);
+// Update (staff) — audited (with before/after) like every staff write.
+router.put('/complaints/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('complaint'), validate(V.complaint.update), complaintCtrl.updateComplaint);
 
 // ── SLA CONFIG & BREACHES ─────────────────────────────────────────────────────
 router.get('/admin/sla/config', authenticate, authorize('admin'), async (req, res) => {
@@ -1395,6 +1491,8 @@ router.get('/admin/sla/breaches', authenticate, authorize('admin', 'supervisor')
     const { Op } = require('sequelize');
     const { is_resolved, breach_type, page = 1, limit = 20 } = req.query;
     const where = { ...dateRangeWhere(req.query) };
+    const sc = await scope.supervisorScope(req);
+    if (sc) where.gardener_id = { [Op.in]: sc.gardenerIds.length ? sc.gardenerIds : [0] };
     if (is_resolved !== undefined) where.is_resolved = is_resolved === 'true';
     if (breach_type) where.breach_type = breach_type;
     const { count, rows } = await SLABreach.findAndCountAll({
@@ -1417,7 +1515,7 @@ router.get('/admin/sla/breaches', authenticate, authorize('admin', 'supervisor')
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
-router.put('/admin/sla/breaches/:id/resolve', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.put('/admin/sla/breaches/:id/resolve', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('sla'), async (req, res) => {
   try {
     const { SLABreach } = require('../models');
     await SLABreach.update({ is_resolved: true, resolved_at: new Date() }, { where: { id: req.params.id } });
@@ -1504,7 +1602,10 @@ async function salesCheckinGate(req, res) {
   return false;
 }
 
-router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+// Sales leads (marketing sheet). Supervisors (Operations) have no leads access.
+// NOTE: the gardener field-lead list that used to be declared as a second
+// GET /admin/leads (and was shadowed by this one) is GET /admin/field-leads.
+router.get('/admin/leads', authenticate, authorize('admin'), async (req, res) => {
   try {
     if (!(await salesCheckinGate(req, res))) return;
     // Refresh from the sheet first (throttled to every 2 min; never blocks the
@@ -1518,9 +1619,9 @@ router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), async
     await leadsService.reassignLateCheckins().catch((e) => console.error('[leads] late-checkin sweep failed:', e.message));
     const { Lead } = require('../models');
     // Only the super admin and business managers see every lead; everyone else
-    // sees just the leads assigned to them (matched on their panel account name).
+    // sees just the leads assigned to them — by owner user id, never by name.
     const seesAll = req.user.role === 'admin' || req.user.role === 'business';
-    const where = seesAll ? {} : { assigned_to_name: req.user.name || '' };
+    const where = seesAll ? {} : { assigned_to_id: req.user.id };
     const leads = await Lead.findAll({
       where,
       order: [['sheet_date', 'DESC'], ['id', 'DESC']],
@@ -1538,7 +1639,7 @@ router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), async
     });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.patch('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.patch('/admin/leads/:id', authenticate, authorize('admin'), async (req, res) => {
   try {
     if (!(await salesCheckinGate(req, res))) return;
     const { Lead } = require('../models');
@@ -1548,31 +1649,37 @@ router.patch('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'),
     // assigned to them (404, not 403, so the existence of other people's leads
     // isn't leaked).
     const isSuper = req.user.role === 'admin' || req.user.role === 'business';
-    if (!isSuper && lead.assigned_to_name !== (req.user.name || '')) {
+    if (!isSuper && Number(lead.assigned_to_id) !== Number(req.user.id)) {
       return res.status(404).json({ success: false, message: 'Lead not found' });
     }
     const { status, notes, follow_up_on, follow_up_time, assigned_to_name } = req.body || {};
     const patch = {};
-    if (assigned_to_name !== undefined) {
+    if (assigned_to_name !== undefined || (req.body && req.body.assigned_to_id !== undefined)) {
       // Only the super admin / business manager may reassign a lead; others
       // manage status/notes only.
       if (!isSuper) {
         return res.status(403).json({ success: false, message: 'Only an admin or business manager can reassign leads' });
       }
       const name = String(assigned_to_name || '').trim().slice(0, 100);
-      if (name) {
+      let owner = null;
+      // Prefer an explicit owner id (assigned_to_id); the name stays for display.
+      const { User } = require('../models');
+      if (req.body.assigned_to_id) {
+        owner = await User.findOne({ where: { id: parseInt(req.body.assigned_to_id) || 0, is_active: true, role: rbac.STAFF_ROLES } });
+        if (!owner) return res.status(400).json({ success: false, message: 'No active panel account with that id' });
+      } else if (name) {
         // Only real, active panel accounts can own a lead — no free-text names.
-        const { User } = require('../models');
-        const owner = await User.findOne({
+        owner = await User.findOne({
           where: { name, is_active: true, role: rbac.STAFF_ROLES },
         });
         if (!owner) return res.status(400).json({ success: false, message: `No active panel account named "${name}"` });
       }
-      patch.assigned_to_name = name || null;
-      patch.assigned_at = name ? new Date() : null;
+      patch.assigned_to_name = owner ? owner.name : null;
+      patch.assigned_to_id = owner ? owner.id : null;
+      patch.assigned_at = owner ? new Date() : null;
       // Record who made the manual assignment, so the panel can show it.
-      patch.assigned_by_name = name ? (req.user.name || req.user.phone || 'Admin') : null;
-      patch.assigned_via = name ? 'manual' : null;
+      patch.assigned_by_name = owner ? (req.user.name || req.user.phone || 'Admin') : null;
+      patch.assigned_via = owner ? 'manual' : null;
     }
     if (status !== undefined) {
       const allowed = ['new', 'contacted', 'not_connected', 'follow_up', 'booked', 'completed', 'not_interested', 'invalid'];
@@ -1748,7 +1855,7 @@ router.get('/admin/leads/report', authenticate, authorize('admin'), async (req, 
 // are kept), then re-runs assignment with the current logic, under which a
 // lead already handled by someone is assigned to that handler.
 router.get('/admin/maintenance/reassign-leads', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { Lead } = require('../models');
     const { Op } = require('sequelize');
@@ -1761,7 +1868,7 @@ router.get('/admin/maintenance/reassign-leads', async (req, res) => {
       if (admin && admin.name) autoNames.push(admin.name);
     } catch (e) { /* ignore */ }
     const [cleared] = await Lead.update(
-      { assigned_to_name: null, assigned_at: null, assigned_via: null },
+      { assigned_to_name: null, assigned_to_id: null, assigned_at: null, assigned_via: null },
       // Only auto-made assignments; a manual one has assigned_by_name set.
       { where: { assigned_to_name: { [Op.in]: autoNames }, assigned_by_name: null } }
     );
@@ -1773,7 +1880,7 @@ router.get('/admin/maintenance/reassign-leads', async (req, res) => {
 // (names stamped by mere status clicks before saving became the only trigger).
 // Optional &name=... clears only that person's stamps.
 router.get('/admin/maintenance/clear-lead-handlers', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { Lead } = require('../models');
     const { Op } = require('sequelize');
@@ -1946,7 +2053,11 @@ const pickPlanFields = (body) => {
   if (out.status && !['active', 'inactive'].includes(out.status)) delete out.status;
   return out;
 };
-router.get('/admin/manual-plans', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+// Supervisors: only plans served by a gardener in their team (matched on the
+// plan's gardener_name — offline plans carry no gardener id).
+router.get('/admin/manual-plans', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data'), (p, sc) => sc.nameSet.has(String(p.gardener_name || '').trim().toLowerCase())),
+  async (req, res) => {
   try {
     const { ManualPlan, ManualPlanVisit } = require('../models');
     const plans = await ManualPlan.findAll({
@@ -1967,7 +2078,7 @@ router.post('/admin/manual-plans', authenticate, authorize('admin', 'supervisor'
     res.json({ success: true, data: plan });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.patch('/admin/manual-plans/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.patch('/admin/manual-plans/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('manualPlan'), async (req, res) => {
   try {
     const { ManualPlan } = require('../models');
     const plan = await ManualPlan.findByPk(req.params.id);
@@ -1986,7 +2097,7 @@ router.delete('/admin/manual-plans/:id', authenticate, authorize('admin'), async
     res.json({ success: true });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.post('/admin/manual-plans/:id/visits', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.post('/admin/manual-plans/:id/visits', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('manualPlan'), async (req, res) => {
   try {
     const { ManualPlan, ManualPlanVisit } = require('../models');
     const plan = await ManualPlan.findByPk(req.params.id);
@@ -1999,7 +2110,7 @@ router.post('/admin/manual-plans/:id/visits', authenticate, authorize('admin', '
     res.json({ success: true, data: visit });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.delete('/admin/manual-plans/:id/visits/:visitId', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.delete('/admin/manual-plans/:id/visits/:visitId', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('manualPlan'), async (req, res) => {
   try {
     const { ManualPlanVisit } = require('../models');
     const n = await ManualPlanVisit.destroy({ where: { id: req.params.visitId, plan_id: req.params.id } });
@@ -2010,7 +2121,7 @@ router.delete('/admin/manual-plans/:id/visits/:visitId', authenticate, authorize
 // One-time browser/CLI tool: bulk-import plans parsed from the Excel sheet.
 // Body: { plans: [{ ...PLAN_FIELDS, visits: ['YYYY-MM-DD', ...] }] }, &replace=1 wipes first.
 router.post('/admin/maintenance/import-manual-plans', async (req, res) => {
-  if (req.query.key !== 'gharkamali') return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!maintenanceKeyOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   try {
     const { ManualPlan, ManualPlanVisit } = require('../models');
     if (req.query.replace === '1') {
@@ -2070,6 +2181,8 @@ router.post('/gardener/engagement/accept-tnc', authenticate, authorize('gardener
 router.get('/gardener/engagement/switch', authenticate, authorize('gardener'), engagementCtrl.mySwitch);
 router.post('/gardener/engagement/switch', authenticate, authorize('gardener'), engagementCtrl.requestSwitch);
 router.post('/gardener/engagement/switch/:id/cancel', authenticate, authorize('gardener'), engagementCtrl.cancelSwitch);
+// Payroll module (RBAC 'payroll'): model switches, gardener policy, engagement,
+// registration fee, monthly payouts, adjustments, referrals.
 router.get('/admin/model-switches', authenticate, authorize('admin'), engagementCtrl.adminSwitches);
 router.post('/admin/model-switches/:id/approve', authenticate, authorize('admin'), engagementCtrl.approveSwitch);
 router.post('/admin/model-switches/:id/reject', authenticate, authorize('admin'), engagementCtrl.rejectSwitch);
@@ -2097,7 +2210,15 @@ router.get('/admin/payouts/statements/:id', authenticate, authorize('admin'), pa
 router.post('/admin/payouts/generate', authenticate, authorize('admin'), payoutCtrl.generate);
 router.patch('/admin/payouts/statements/:id/pay', authenticate, authorize('admin'), payoutCtrl.markPaid);
 router.get('/admin/payouts/gardeners/:id/earnings', authenticate, authorize('admin'), payoutCtrl.gardenerEarnings);
-router.post('/admin/payouts/gardeners/:id/adjustment', authenticate, authorize('admin'), payoutCtrl.addAdjustment);
+// Maker-checker: |adjustment| at/above approval_thresholds.payout_adjustment_paise
+// waits for a different approver with payroll:approve.
+approvals.register('payout_adjustment', { module: 'payroll', handler: payoutCtrl.addAdjustment });
+router.post('/admin/payouts/gardeners/:id/adjustment', authenticate, authorize('admin'),
+  approvals.gate('payout_adjustment', {
+    module: 'payroll', thresholdKey: 'payout_adjustment_paise',
+    measure: (req) => ({ amount_paise: Math.round(Number(req.body.amount_paise)) || 0, summary: `Payout adjustment ₹${((Number(req.body.amount_paise) || 0) / 100).toFixed(2)} for gardener #${req.params.id}` }),
+  }),
+  payoutCtrl.addAdjustment);
 router.get('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.listReferrals);
 router.post('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.createReferral);
 router.post('/admin/gardener-referrals/:id/hold', authenticate, authorize('admin'), payoutCtrl.resolveReferralHold);
@@ -2124,15 +2245,20 @@ router.post('/admin/gardener-misconduct/:id/withdraw', authenticate, authorize('
 // ─── VISIT REPORT (checklist responses, full report, customer requests) ──────
 router.put('/gardener/visits/:bookingId/checklist', authenticate, authorize('gardener'), visitReportCtrl.saveChecklist);
 router.post('/gardener/visits/:bookingId/requests', authenticate, authorize('gardener'), visitReportCtrl.createRequest);
-router.get('/visits/:bookingId/report', authenticate, visitReportCtrl.getReport);
+router.get('/visits/:bookingId/report', authenticate, scope.guardEntity('booking', 'bookingId'), visitReportCtrl.getReport);
 router.post('/customer-requests', authenticate, authorize('customer'), visitReportCtrl.createRequest);
 router.get('/customer-requests', authenticate, authorize('customer'), visitReportCtrl.myRequests);
 router.post('/customer-requests/:id/respond', authenticate, authorize('customer'), visitReportCtrl.respondToQuote);
-router.get('/admin/visits', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminVisits);
-router.post('/admin/visits/:bookingId/reopen-checklist', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.reopenChecklist);
-router.get('/admin/customer-requests', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminListRequests);
-router.patch('/admin/customer-requests/:id', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminUpdateRequest);
-router.post('/admin/customer-requests/:id/convert', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.convertRequest);
+// Supervisors: scoped to their team's visits / customers (scope.service).
+const bookingInScope = (b, sc) => scope.bookingVisible(sc, b);
+const gBooking = scope.guardEntity('booking', 'bookingId');
+router.get('/admin/visits', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data'), bookingInScope), visitReportCtrl.adminVisits);
+router.post('/admin/visits/:bookingId/reopen-checklist', authenticate, authorize('admin', 'supervisor'), gBooking, visitReportCtrl.reopenChecklist);
+router.get('/admin/customer-requests', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data'), (r, sc, { custIds }) => custIds.has(Number(r.customer_id))), visitReportCtrl.adminListRequests);
+router.patch('/admin/customer-requests/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('customerRequest'), visitReportCtrl.adminUpdateRequest);
+router.post('/admin/customer-requests/:id/convert', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('customerRequest'), visitReportCtrl.convertRequest);
 
 // Visit report hardening: summary, GPS status, customer confirmation/history,
 // admin overrides with audit trail, GPS trail, repeat issues, ops tasks.
@@ -2141,22 +2267,23 @@ router.put('/gardener/visits/:bookingId/summary', authenticate, authorize('garde
 router.post('/gardener/visits/:bookingId/gps-status', authenticate, authorize('gardener'), fieldCtrl.reportGpsStatus);
 router.post('/visits/:bookingId/confirmation', authenticate, authorize('customer'), visitReportCtrl.customerConfirmation);
 router.get('/visits/history', authenticate, authorize('customer'), visitOpsCtrl.myHistory);
-router.get('/admin/visits/repeat-issues', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.repeatIssues);
-router.post('/admin/visits/:bookingId/lock', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.relockReport);
-router.post('/admin/visits/:bookingId/review', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.markReviewed);
-router.patch('/admin/visits/:bookingId/checklist', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editChecklist);
-router.patch('/admin/visits/:bookingId/summary', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editSummary);
-router.post('/admin/visits/:bookingId/photos', authenticate, authorize('admin', 'supervisor'), uploadVisit.single('photo'), fieldCtrl.uploadVisitPhoto);
-router.post('/admin/visits/:bookingId/photos/:photoId/hide', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.hidePhoto);
-router.post('/admin/visits/:bookingId/photos/:photoId/unhide', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.unhidePhoto);
-router.post('/admin/visits/:bookingId/materials', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.addMaterials);
-router.patch('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editMaterial);
-router.delete('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.deleteMaterial);
-router.patch('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.editHealthReport);
-router.delete('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.deleteHealthReport);
-router.get('/admin/visits/:bookingId/audit', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.auditTrail);
-router.get('/admin/visits/:bookingId/trail', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.gpsTrail);
-router.get('/admin/customers/:id/visit-history', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.adminCustomerHistory);
+router.get('/admin/visits/repeat-issues', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data'), (r, sc, { custIds }) => r.customer_id == null || custIds.has(Number(r.customer_id))), visitOpsCtrl.repeatIssues);
+router.post('/admin/visits/:bookingId/lock', authenticate, authorize('admin', 'supervisor'), gBooking, visitReportCtrl.relockReport);
+router.post('/admin/visits/:bookingId/review', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.markReviewed);
+router.patch('/admin/visits/:bookingId/checklist', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.editChecklist);
+router.patch('/admin/visits/:bookingId/summary', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.editSummary);
+router.post('/admin/visits/:bookingId/photos', authenticate, authorize('admin', 'supervisor'), gBooking, uploadVisit.single('photo'), fieldCtrl.uploadVisitPhoto);
+router.post('/admin/visits/:bookingId/photos/:photoId/hide', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.hidePhoto);
+router.post('/admin/visits/:bookingId/photos/:photoId/unhide', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.unhidePhoto);
+router.post('/admin/visits/:bookingId/materials', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.addMaterials);
+router.patch('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.editMaterial);
+router.delete('/admin/visits/:bookingId/materials/:id', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.deleteMaterial);
+router.patch('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.editHealthReport);
+router.delete('/admin/visits/:bookingId/health/:id', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.deleteHealthReport);
+router.get('/admin/visits/:bookingId/audit', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.auditTrail);
+router.get('/admin/visits/:bookingId/trail', authenticate, authorize('admin', 'supervisor'), gBooking, visitOpsCtrl.gpsTrail);
+router.get('/admin/customers/:id/visit-history', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('customer'), visitOpsCtrl.adminCustomerHistory);
 router.get('/admin/ops-tasks', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.listTasks);
 router.post('/admin/ops-tasks', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.createTask);
 router.patch('/admin/ops-tasks/:id', authenticate, authorize('admin', 'supervisor'), visitOpsCtrl.updateTask);
@@ -2170,29 +2297,50 @@ router.get('/gardener/assets/requests', authenticate, authorize('gardener'), ass
 router.post('/gardener/assets/request', authenticate, authorize('gardener'), assetCtrl.requestTool);
 router.post('/gardener/assets/:allocationId/acknowledge', authenticate, authorize('gardener'), assetCtrl.acknowledge);
 router.post('/gardener/assets/:allocationId/report', authenticate, authorize('gardener'), assetCtrl.reportIssue);
-router.get('/admin/assets/dashboard', authenticate, authorize('admin', 'supervisor'), assetCtrl.dashboard);
-router.get('/admin/assets/requests', authenticate, authorize('admin', 'supervisor'), assetCtrl.listRequests);
-router.post('/admin/assets/requests/:id/approve', authenticate, authorize('admin', 'supervisor'), assetCtrl.approveRequest);
-router.post('/admin/assets/requests/:id/reject', authenticate, authorize('admin', 'supervisor'), assetCtrl.rejectRequest);
-router.post('/admin/assets/requests/:id/fulfil', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.fulfilRequest);
-router.get('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.list);
+// Supervisors: shared unallocated stock + tools held by their own team.
+const assetInScope = (a, sc) => !(a.allocations && a.allocations.length) || a.allocations.some((al) => sc.gardenerSet.has(Number(al.gardener_id)));
+router.get('/admin/assets/dashboard', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data', 'by_gardener'), (g, sc) => sc.gardenerSet.has(Number(g.gardener && g.gardener.id))), assetCtrl.dashboard);
+router.get('/admin/assets/requests', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data'), (r, sc) => sc.gardenerSet.has(Number(r.gardener_id))), assetCtrl.listRequests);
+router.post('/admin/assets/requests/:id/approve', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('assetRequest'), assetCtrl.approveRequest);
+router.post('/admin/assets/requests/:id/reject', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('assetRequest'), assetCtrl.rejectRequest);
+router.post('/admin/assets/requests/:id/fulfil', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('assetRequest'), assetPhotos, assetCtrl.fulfilRequest);
+router.get('/admin/assets', authenticate, authorize('admin', 'supervisor'), scope.filterList(scope.at('data'), assetInScope), assetCtrl.list);
 router.post('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.create);
-router.get('/admin/assets/:id/history', authenticate, authorize('admin', 'supervisor'), assetCtrl.history);
-router.patch('/admin/assets/:id', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.update);
-router.post('/admin/assets/:id/allocate', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.allocate);
-router.post('/admin/assets/:id/return', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.returnAsset);
-router.post('/admin/assets/:id/transfer', authenticate, authorize('admin', 'supervisor'), assetCtrl.transfer);
-router.post('/admin/assets/:id/replace', authenticate, authorize('admin', 'supervisor'), assetPhotos, assetCtrl.replace);
-router.post('/admin/assets/:id/maintenance', authenticate, authorize('admin', 'supervisor'), assetCtrl.recordMaintenance);
-router.get('/admin/gardeners/:id/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.gardenerAssets);
+router.get('/admin/assets/:id/history', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetCtrl.history);
+router.patch('/admin/assets/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetPhotos, assetCtrl.update);
+router.post('/admin/assets/:id/allocate', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetPhotos, scope.guardBodyGardener('gardener_id'), assetCtrl.allocate);
+router.post('/admin/assets/:id/return', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetPhotos, assetCtrl.returnAsset);
+router.post('/admin/assets/:id/transfer', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), scope.guardBodyGardener('to_gardener_id'), assetCtrl.transfer);
+router.post('/admin/assets/:id/replace', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetPhotos, assetCtrl.replace);
+router.post('/admin/assets/:id/maintenance', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('asset'), assetCtrl.recordMaintenance);
+router.get('/admin/gardeners/:id/assets', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), assetCtrl.gardenerAssets);
 
 // ─── WAVE DISPATCH (job offers in ranked waves; first accept wins) ───────────
 router.get('/gardener/offers', authenticate, authorize('gardener'), dispatchCtrl.myOffers);
 router.post('/gardener/offers/:id/accept', authenticate, authorize('gardener'), dispatchCtrl.acceptOffer);
 router.post('/gardener/offers/:id/decline', authenticate, authorize('gardener'), dispatchCtrl.declineOffer);
 router.post('/gardener/jobs/:bookingId/cancel', authenticate, authorize('gardener'), dispatchCtrl.cancelJob);
-router.get('/admin/dispatch', authenticate, authorize('admin', 'supervisor'), dispatchCtrl.monitor);
-router.post('/admin/dispatch/:bookingId/restart', authenticate, authorize('admin', 'supervisor'), dispatchCtrl.restart);
+// RBAC module 'dispatch' (not 'bookings'): sales cannot restart dispatch.
+// Supervisors: team bookings + unassigned bookings in their geography.
+const zoneBookingIds = async (req, res, next) => {
+  try {
+    const sc = await scope.supervisorScope(req);
+    if (sc) {
+      const { Booking } = require('../models');
+      const { Op } = require('sequelize');
+      const rows = await Booking.findAll({ where: { gardener_id: null, geofence_id: { [Op.in]: sc.geofenceIds.length ? sc.geofenceIds : [0] } }, attributes: ['id'], raw: true });
+      sc.zoneBookingIds = new Set(rows.map((r) => r.id));
+    }
+    next();
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};
+router.get('/admin/dispatch', authenticate, authorize('admin', 'supervisor'), zoneBookingIds,
+  scope.filterList(scope.at('data'), (b, sc) => (b.gardener_id ? sc.gardenerSet.has(Number(b.gardener_id)) : sc.zoneBookingIds.has(b.id))
+    || (b.dispatchOffers || []).some((o) => sc.gardenerSet.has(Number(o.gardener_id)))),
+  dispatchCtrl.monitor);
+router.post('/admin/dispatch/:bookingId/restart', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking', 'bookingId'), dispatchCtrl.restart);
 
 router.get('/gardener/profile', authenticate, authorize('gardener'), async (req, res) => {
   try {
@@ -2283,8 +2431,10 @@ router.delete('/gardener/documents/:id', authenticate, authorize('gardener'), as
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
-// Admin: view a gardener's documents
-router.get('/admin/gardeners/:id/documents', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+// Admin: view a gardener's documents (Aadhaar/PAN/passbook — never supervisors;
+// panel roles need staff_sensitive:view on top of staff access).
+const needsSensitive = rbac.requirePermission('staff_sensitive', 'view');
+router.get('/admin/gardeners/:id/documents', authenticate, authorize('admin'), needsSensitive, async (req, res) => {
   try {
     const { GardenerDocument } = require('../models');
     const docs = await GardenerDocument.findAll({ where: { user_id: req.params.id }, order: [['created_at', 'DESC']] });
@@ -2293,7 +2443,7 @@ router.get('/admin/gardeners/:id/documents', authenticate, authorize('admin', 's
 });
 
 // Admin: update document status (verify / reject)
-router.patch('/admin/gardeners/:gardener_id/documents/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.patch('/admin/gardeners/:gardener_id/documents/:id', authenticate, authorize('admin'), needsSensitive, async (req, res) => {
   try {
     const { GardenerDocument } = require('../models');
     const { status, admin_notes } = req.body;
@@ -2336,7 +2486,9 @@ router.put('/notifications/read-all', authenticate, async (req, res) => {
 });
 
 // ── ADMIN: SINGLE GARDENER DETAIL ─────────────────────────────────────────────
-router.get('/admin/gardeners/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+// Bank/ID/salary fields are masked by scope.maskSensitive for staff without
+// staff_sensitive / payroll view (supervisors always masked).
+router.get('/admin/gardeners/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), async (req, res) => {
   try {
     const { User, GardenerProfile, GardenerZone, Geofence, RewardPenalty, Booking } = require('../models');
     const { Op } = require('sequelize');
@@ -2367,7 +2519,7 @@ router.patch('/admin/gardeners/:id/toggle', authenticate, authorize('admin'), as
 });
 
 // ── ADMIN: GARDENER ZONE ASSIGNMENT ──────────────────────────────────────────
-router.get('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/gardeners/:id/zones', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('gardener'), async (req, res) => {
   try {
     const { GardenerZone, Geofence } = require('../models');
     const zones = await GardenerZone.findAll({ where: { gardener_id: req.params.id }, include: [{ model: Geofence, as: 'geofence' }] });
@@ -2523,9 +2675,9 @@ router.patch('/admin/bookings/:id/status', authenticate, authorize('admin'), asy
       await BookingLog.create({
         booking_id: booking.id,
         event_type: VALID.includes(status) && status !== 'pending' ? status : 'created',
-        actor_id: req.user.id, actor_role: 'admin',
+        actor_id: req.user.id, actor_role: req.user.role,
         meta: { corrected_from: oldStatus, corrected_to: status },
-        description: `Status corrected by admin: ${oldStatus} → ${status}${reason ? ` (${reason})` : ''}`,
+        description: `Status corrected by ${req.user.name || req.user.role} (${req.user.role}): ${oldStatus} → ${status}${reason ? ` (${reason})` : ''}`,
       });
     } catch (e) { console.error('status-correction log failed:', e.message); }
 
@@ -2544,7 +2696,9 @@ router.patch('/admin/bookings/:id/status', authenticate, authorize('admin'), asy
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
-router.patch('/admin/bookings/:id/reassign', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+// RBAC: 'dispatch' module (ROUTE_RULES) — sales cannot reassign. Supervisors:
+// booking in scope and the new gardener in their team.
+router.patch('/admin/bookings/:id/reassign', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking'), scope.guardBodyGardener('gardener_id'), async (req, res) => {
   try {
     const { Booking, User, GardenerProfile } = require('../models');
     const { gardener_id, reason } = req.body;
@@ -2590,7 +2744,7 @@ router.patch('/admin/bookings/:id/reassign', authenticate, authorize('admin', 's
 });
 
 // ── ADMIN: SINGLE CUSTOMER DETAIL ─────────────────────────────────────────────
-router.get('/admin/customers/:id', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/customers/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('customer'), async (req, res) => {
   try {
     const { User, Booking, Subscription, ServicePlan, Payment, Order, OrderItem, Product, Wishlist, sequelize } = require('../models');
     const { Op } = require('sequelize');
@@ -2675,7 +2829,7 @@ router.get('/admin/customers/:id', authenticate, authorize('admin', 'supervisor'
 });
 
 // ── BOOKING LOGS TIMELINE ─────────────────────────────────────────────────────
-router.get('/admin/bookings/:id/logs', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
+router.get('/admin/bookings/:id/logs', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking'), async (req, res) => {
   try {
     const { BookingLog, User } = require('../models');
     const logs = await BookingLog.findAll({
@@ -2836,11 +2990,26 @@ router.get('/admin/search', authenticate, authorize('admin', 'supervisor'), asyn
     if (!q || q.length < 2) return res.status(400).json({ success: false, message: 'Search query must be at least 2 characters' });
 
     const searchTerm = `%${q}%`;
+    // Each result group is limited to what the caller may view: supervisors get
+    // their team / in-scope bookings & customers and no shop orders; panel roles
+    // get only the groups whose module they can view.
+    const sc = await scope.supervisorScope(req);
+    const matrix = await rbac.getMatrix();
+    const may = (m) => rbac.can(req.user, m, 'view', matrix);
+    const none = Promise.resolve([]);
+    const custWhere = { role: 'customer', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }, { email: { [Op.like]: searchTerm } }] };
+    const gardWhere = { role: 'gardener', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }] };
+    const bookWhere = { booking_number: { [Op.like]: searchTerm } };
+    if (sc) {
+      custWhere.id = { [Op.in]: [...(await scope.customerIds(sc)), 0] };
+      gardWhere.id = { [Op.in]: [...sc.gardenerIds, 0] };
+      bookWhere[Op.and] = [scope.bookingWhere(sc)];
+    }
     const [customers, gardeners, bookings, orders] = await Promise.all([
-      User.findAll({ where: { role: 'customer', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }, { email: { [Op.like]: searchTerm } }] }, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }),
-      User.findAll({ where: { role: 'gardener', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }] }, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }),
-      Booking.findAll({ where: { [Op.or]: [{ booking_number: { [Op.like]: searchTerm } }] }, attributes: ['id', 'booking_number', 'status', 'scheduled_date'], limit: 5 }),
-      Order.findAll({ where: { [Op.or]: [{ order_number: { [Op.like]: searchTerm } }] }, attributes: ['id', 'order_number', 'status', 'total_amount'], limit: 5 })
+      may('customers') ? User.findAll({ where: custWhere, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }) : none,
+      may('staff') ? User.findAll({ where: gardWhere, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }) : none,
+      may('bookings') ? Booking.findAll({ where: bookWhere, attributes: ['id', 'booking_number', 'status', 'scheduled_date'], limit: 5 }) : none,
+      (!sc && may('shop')) ? Order.findAll({ where: { [Op.or]: [{ order_number: { [Op.like]: searchTerm } }] }, attributes: ['id', 'order_number', 'status', 'total_amount'], limit: 5 }) : none,
     ]);
 
     res.json({
@@ -2855,6 +3024,13 @@ router.get('/admin/reports/export', authenticate, authorize('admin'), async (req
   try {
     const db = require('../config/database');
     const { type = 'bookings', format = 'csv' } = req.query;
+    // analytics:export (which routes here) must not unlock data the role can't
+    // otherwise view: each report type also needs its own module's export right.
+    const REPORT_MODULE = { bookings: 'bookings', orders: 'shop', earnings: 'payroll', customers: 'customers', visits: 'operations' };
+    if (REPORT_MODULE[type] && !(await rbac.userCan(req.user, REPORT_MODULE[type], 'export'))) {
+      return res.status(403).json({ success: false, message: `You need ${REPORT_MODULE[type]}:export for the ${type} report` });
+    }
+    req.auditExport = { module: REPORT_MODULE[type] || 'analytics', report: type };
     // Visit reports: duration, travel KM, checklist completion, photo counts,
     // plant health and flags (CSV or XLSX; same filters as GET /admin/visits).
     if (type === 'visits') return require('../controllers/visitOps.controller').exportVisits(req, res);
@@ -3194,15 +3370,22 @@ router.get('/gardener/leaves', authenticate, authorize('gardener'), fieldCtrl.ge
 router.get('/gardener/supervisor', authenticate, authorize('gardener'), fieldCtrl.getMySupervisor);
 
 // Admin / supervisor review
-router.get('/admin/leads', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetLeads);
-router.put('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminReviewLead);
-router.get('/admin/escalations', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetEscalations);
-router.put('/admin/escalations/:id/resolve', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminResolveEscalation);
+// Gardener-raised service leads. This list used to be a SECOND `GET /admin/leads`
+// that was shadowed by the sales-lead list above and so never reachable — it now
+// lives at /admin/field-leads (RBAC module 'operations'). Review is PUT
+// /admin/field-leads/:id; PUT /admin/leads/:id stays as an alias (no sales-lead
+// PUT exists) and is gated as operations:approve in rbac ROUTE_RULES.
+const teamGardenerRow = (x, sc) => sc.gardenerSet.has(Number(x.gardener_id));
+router.get('/admin/field-leads', authenticate, authorize('admin', 'supervisor'), scope.filterList(scope.at('data'), teamGardenerRow), fieldCtrl.adminGetLeads);
+router.put('/admin/field-leads/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('serviceLead'), fieldCtrl.adminReviewLead);
+router.put('/admin/leads/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('serviceLead'), fieldCtrl.adminReviewLead);
+router.get('/admin/escalations', authenticate, authorize('admin', 'supervisor'), scope.filterList(scope.at('data'), teamGardenerRow), fieldCtrl.adminGetEscalations);
+router.put('/admin/escalations/:id/resolve', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('escalation'), fieldCtrl.adminResolveEscalation);
 router.get('/admin/attendance', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetAttendance);
 router.post('/admin/attendance', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminCreateAttendance);
 router.patch('/admin/attendance/:id', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminCorrectAttendance);
 router.get('/admin/leaves', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetLeaves);
-router.put('/admin/leaves/:id', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminReviewLeave);
+router.put('/admin/leaves/:id', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('leave'), fieldCtrl.adminReviewLeave);
 router.get('/admin/checklist-templates', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetChecklistTemplates);
 router.put('/admin/checklist-templates/:service_type', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminUpdateChecklistTemplate);
-router.get('/admin/visits/:bookingId/report', authenticate, authorize('admin', 'supervisor'), fieldCtrl.adminGetVisitReport);
+router.get('/admin/visits/:bookingId/report', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking', 'bookingId'), fieldCtrl.adminGetVisitReport);

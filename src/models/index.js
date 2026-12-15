@@ -8,12 +8,29 @@ const User = sequelize.define('User', {
   phone: { type: DataTypes.STRING(15), allowNull: false, unique: true },
   email: { type: DataTypes.STRING(100), unique: true },
   password: { type: DataTypes.STRING(255) },
-  // admin = Super Admin; supervisor = Operations; accounts/sales/business are
-  // RBAC-governed panel roles (see services/rbac.service.js).
-  role: { type: DataTypes.ENUM('admin', 'supervisor', 'gardener', 'customer', 'accounts', 'sales', 'business', 'hr'), defaultValue: 'customer' },
+  // admin = Super Admin; supervisor = Operations; accounts/sales/business/hr
+  // are RBAC-governed panel roles (see services/rbac.service.js). A plain
+  // string (not an ENUM) so the Super Admin can add custom panel roles
+  // (panel_roles table) — built-in values are unchanged.
+  role: { type: DataTypes.STRING(30), allowNull: false, defaultValue: 'customer' },
   // Per-user RBAC overrides: { "module:action": true|false } on top of the role matrix.
   permissions: { type: DataTypes.JSON },
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true },
+  // ── Session / account security (panel accounts) ──
+  // Bumped on password change, deactivation, suspension, role change and 2FA
+  // reset: every token minted before carries the old value and is rejected.
+  token_version: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  password_changed_at: { type: DataTypes.DATE },
+  // Suspended ≠ deactivated: a suspended account cannot log in but is shown
+  // separately (temporary hold); is_active=false is the permanent off switch.
+  suspended_at: { type: DataTypes.DATE },
+  suspended_reason: { type: DataTypes.STRING(300) },
+  // Invite flow: sha256 of a one-time set-password token (never the token).
+  invite_token_hash: { type: DataTypes.STRING(64) },
+  invite_expires_at: { type: DataTypes.DATE },
+  // TOTP 2FA (RFC 6238). Secret stored AES-GCM encrypted (services/totp.service).
+  totp_secret: { type: DataTypes.STRING(255) },
+  totp_enabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   is_approved: { type: DataTypes.BOOLEAN, defaultValue: false },
   profile_image: { type: DataTypes.STRING(500) },
   fcm_token: { type: DataTypes.STRING(500) },
@@ -1378,6 +1395,10 @@ const Lead = sequelize.define('Lead', {
   status_updated_by: { type: DataTypes.INTEGER },
   status_updated_by_name: { type: DataTypes.STRING(100) }, // panel user who last acted on this lead
   assigned_to_name: { type: DataTypes.STRING(100) },       // sales person this lead belongs to
+  // Owner's user id — what record-level scoping uses (names can collide or
+  // change). Kept in step with assigned_to_name by the beforeSave hook below
+  // and backfilled from name matches at boot.
+  assigned_to_id: { type: DataTypes.INTEGER },
   assigned_at: { type: DataTypes.DATE },
   assigned_by_name: { type: DataTypes.STRING(100) },       // admin who assigned manually; null = auto-assigned
   assigned_via: { type: DataTypes.STRING(20) },            // handler | stale | service | split | manual
@@ -1385,6 +1406,21 @@ const Lead = sequelize.define('Lead', {
   tableName: 'leads',
   underscored: true,
   indexes: [{ fields: ['status'] }, { fields: ['sheet_date'] }],
+});
+// Every code path that (re)assigns a lead writes assigned_to_name; resolve it
+// to the owning panel account's id here so scoping never depends on names.
+Lead.addHook('beforeSave', async (lead) => {
+  if (!lead.changed('assigned_to_name') || lead.changed('assigned_to_id')) return;
+  const name = lead.get('assigned_to_name');
+  if (!name) { lead.set('assigned_to_id', null); return; }
+  try {
+    const { Op } = require('sequelize');
+    const owner = await User.findOne({
+      where: { name, role: { [Op.notIn]: ['customer', 'gardener'] } },
+      order: [['is_active', 'DESC'], ['id', 'ASC']], attributes: ['id'],
+    });
+    lead.set('assigned_to_id', owner ? owner.id : null);
+  } catch (e) { /* never block a lead save over the id lookup */ }
 });
 
 // Every save a panel user makes on a lead (status/notes/follow-up, or an
@@ -1482,9 +1518,17 @@ const AuditLog = sequelize.define('AuditLog', {
   method: { type: DataTypes.STRING(10) },
   path: { type: DataTypes.STRING(500) },
   module: { type: DataTypes.STRING(40) },
-  action: { type: DataTypes.STRING(20) },   // manage | export
+  action: { type: DataTypes.STRING(20) },   // view|create|edit|delete|approve|export|login…
   body: { type: DataTypes.TEXT },           // sanitized request body snapshot
   ip: { type: DataTypes.STRING(64) },
+  // Written AFTER the handler finishes (services/audit.service):
+  entity_type: { type: DataTypes.STRING(40) },   // path segment before the id (bookings, coupons…)
+  entity_id: { type: DataTypes.STRING(64) },     // id/key taken from the path
+  status_code: { type: DataTypes.INTEGER },      // HTTP status the request ended with
+  outcome: { type: DataTypes.STRING(20) },       // success | rejected | failed | pending_approval
+  before_value: { type: DataTypes.TEXT },        // changed fields before (JSON) — updates only
+  after_value: { type: DataTypes.TEXT },         // changed fields after (JSON)
+  user_agent: { type: DataTypes.STRING(255) },
 }, {
   tableName: 'audit_logs',
   underscored: true,
@@ -1578,7 +1622,77 @@ const ManualInvoice = sequelize.define('ManualInvoice', {
   booking_id: { type: DataTypes.INTEGER, references: { model: 'bookings', key: 'id' } },
   subscription_id: { type: DataTypes.INTEGER, references: { model: 'subscriptions', key: 'id' } },
   created_by: { type: DataTypes.INTEGER, references: { model: 'users', key: 'id' } },
+  // Void instead of delete: the GST invoice number stays issued (never reused)
+  // and the row is excluded from revenue/totals.
+  is_void: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  void_reason: { type: DataTypes.STRING(500) },
+  voided_at: { type: DataTypes.DATE },
+  voided_by: { type: DataTypes.INTEGER },
 }, { tableName: 'manual_invoices' });
+
+// ─── CUSTOM PANEL ROLES ───────────────────────────────────────────────────────
+// Roles the Super Admin adds on top of the built-in ones. The key is what
+// users.role holds; the permission row lives in the RBAC matrix (rbac_config)
+// under the same key. Default-deny until the matrix grants something.
+const PanelRole = sequelize.define('PanelRole', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  key: { type: DataTypes.STRING(30), allowNull: false, unique: true },
+  label: { type: DataTypes.STRING(80), allowNull: false },
+  description: { type: DataTypes.STRING(300) },
+  is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  created_by: { type: DataTypes.INTEGER },
+}, { tableName: 'panel_roles', underscored: true });
+
+// ─── APPROVAL REQUESTS (maker-checker) ───────────────────────────────────────
+// An action above its configured threshold is parked here instead of running;
+// a DIFFERENT user holding the module's approve permission runs it. payload
+// keeps the original request so the approved action replays it unchanged.
+const ApprovalRequest = sequelize.define('ApprovalRequest', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  request_type: { type: DataTypes.STRING(40), allowNull: false },   // wallet_credit | payout_adjustment | coupon | expense
+  module: { type: DataTypes.STRING(40), allowNull: false },          // RBAC module whose approve permission decides
+  amount_paise: { type: DataTypes.BIGINT },
+  value_percent: { type: DataTypes.DECIMAL(6, 2) },
+  summary: { type: DataTypes.STRING(300) },
+  payload: { type: DataTypes.JSON },
+  status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'pending' }, // pending|approved|rejected|cancelled|failed
+  reason: { type: DataTypes.STRING(500) },          // requester's note
+  decision_note: { type: DataTypes.STRING(500) },   // approver's reason
+  requested_by: { type: DataTypes.INTEGER, allowNull: false },
+  requested_by_name: { type: DataTypes.STRING(100) },
+  decided_by: { type: DataTypes.INTEGER },
+  decided_by_name: { type: DataTypes.STRING(100) },
+  decided_at: { type: DataTypes.DATE },
+  executed_at: { type: DataTypes.DATE },
+  result: { type: DataTypes.JSON },
+  entity_type: { type: DataTypes.STRING(40) },
+  entity_id: { type: DataTypes.INTEGER },
+}, { tableName: 'approval_requests', underscored: true, indexes: [{ fields: ['status'] }, { fields: ['request_type'] }] });
+
+// ─── EXPENSES & VENDOR BILLS (Accounts) ──────────────────────────────────────
+// draft → submitted → approved/rejected (via approval_requests) → paid.
+const Expense = sequelize.define('Expense', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  kind: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'expense' }, // expense | vendor_bill
+  expense_date: { type: DataTypes.DATEONLY, allowNull: false },
+  vendor: { type: DataTypes.STRING(150) },
+  bill_number: { type: DataTypes.STRING(60) },
+  category: { type: DataTypes.STRING(60), allowNull: false },
+  description: { type: DataTypes.STRING(500) },
+  amount_paise: { type: DataTypes.BIGINT, allowNull: false },      // pre-GST
+  gst_paise: { type: DataTypes.BIGINT, allowNull: false, defaultValue: 0 },
+  total_paise: { type: DataTypes.BIGINT, allowNull: false },
+  vendor_gstin: { type: DataTypes.STRING(20) },
+  attachment_url: { type: DataTypes.STRING(500) },
+  status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'draft' }, // draft|submitted|approved|rejected|paid
+  approval_id: { type: DataTypes.INTEGER },
+  paid_at: { type: DataTypes.DATE },
+  payment_reference: { type: DataTypes.STRING(100) },
+  created_by: { type: DataTypes.INTEGER },
+  created_by_name: { type: DataTypes.STRING(100) },
+  decided_by: { type: DataTypes.INTEGER },
+  decision_note: { type: DataTypes.STRING(500) },
+}, { tableName: 'expenses', underscored: true, indexes: [{ fields: ['status'] }, { fields: ['expense_date'] }] });
 
 // ─── VISIT PHOTO ──────────────────────────────────────────────────────────────
 // Geo/time-stamped photos taken by the gardener during a visit (field-service
@@ -2057,6 +2171,9 @@ const gardenerPayModels = require('./gardenerPay.models')(sequelize, DataTypes, 
 
 module.exports = {
   ...gardenerPayModels,
+  PanelRole,
+  ApprovalRequest,
+  Expense,
   ModelSwitchRequest,
   RatingWarning,
   RatingAppeal,

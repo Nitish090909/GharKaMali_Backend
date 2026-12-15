@@ -121,7 +121,9 @@ const STATEMENTS = [
    WHERE plant_rate_intervals IS NULL`,
   // RBAC panel roles (accounts/sales/business) + per-user permission overrides.
   // MODIFY is idempotent — re-running it with the same enum is a no-op.
-  "ALTER TABLE users MODIFY COLUMN role ENUM('admin','supervisor','gardener','customer','accounts','sales','business','hr') DEFAULT 'customer'",
+  // Since 16 Dec 2026 a VARCHAR, so custom panel roles (panel_roles table) fit;
+  // MySQL keeps every existing ENUM value as the same string.
+  "ALTER TABLE users MODIFY COLUMN role VARCHAR(30) NOT NULL DEFAULT 'customer'",
   'ALTER TABLE users ADD COLUMN permissions JSON NULL',
   // Leads: optional follow-up time ("call me tomorrow at 5 pm")
   'ALTER TABLE leads ADD COLUMN follow_up_time TIME NULL',
@@ -248,6 +250,31 @@ const STATEMENTS = [
   "ALTER TABLE asset_events MODIFY COLUMN event ENUM('created','updated','issued','acknowledged','returned','transferred','damage_reported','lost_reported','maintenance','status_change','replaced') NOT NULL",
   'ALTER TABLE asset_maintenance ADD COLUMN service_type VARCHAR(20) NULL',
   'ALTER TABLE asset_maintenance ADD COLUMN operating_hours DECIMAL(10,1) NULL',
+  // Security (16 Dec 2026): session revocation, suspension, invites, TOTP 2FA.
+  'ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN password_changed_at DATETIME NULL',
+  'ALTER TABLE users ADD COLUMN suspended_at DATETIME NULL',
+  'ALTER TABLE users ADD COLUMN suspended_reason VARCHAR(300) NULL',
+  'ALTER TABLE users ADD COLUMN invite_token_hash VARCHAR(64) NULL',
+  'ALTER TABLE users ADD COLUMN invite_expires_at DATETIME NULL',
+  'ALTER TABLE users ADD COLUMN totp_secret VARCHAR(255) NULL',
+  'ALTER TABLE users ADD COLUMN totp_enabled TINYINT(1) NOT NULL DEFAULT 0',
+  // Audit rows are written after the handler with outcome + before/after.
+  'ALTER TABLE audit_logs ADD COLUMN entity_type VARCHAR(40) NULL',
+  'ALTER TABLE audit_logs ADD COLUMN entity_id VARCHAR(64) NULL',
+  'ALTER TABLE audit_logs ADD COLUMN status_code INT NULL',
+  'ALTER TABLE audit_logs ADD COLUMN outcome VARCHAR(20) NULL',
+  'ALTER TABLE audit_logs ADD COLUMN before_value TEXT NULL',
+  'ALTER TABLE audit_logs ADD COLUMN after_value TEXT NULL',
+  'ALTER TABLE audit_logs ADD COLUMN user_agent VARCHAR(255) NULL',
+  // Leads are scoped by owner id, not name (backfilled at boot from names).
+  'ALTER TABLE leads ADD COLUMN assigned_to_id INT NULL',
+  'ALTER TABLE leads ADD INDEX idx_leads_assigned_to_id (assigned_to_id)',
+  // Manual invoices are voided with a reason, never deleted.
+  'ALTER TABLE manual_invoices ADD COLUMN is_void TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE manual_invoices ADD COLUMN void_reason VARCHAR(500) NULL',
+  'ALTER TABLE manual_invoices ADD COLUMN voided_at DATETIME NULL',
+  'ALTER TABLE manual_invoices ADD COLUMN voided_by INT NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);
