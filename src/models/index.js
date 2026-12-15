@@ -1157,7 +1157,24 @@ const Tip = sequelize.define('Tip', {
   // Whole-tip payout allocation — set exactly once inside the payout-creation
   // transaction, which is what makes paying the same tip twice impossible.
   payout_id: { type: DataTypes.INTEGER, references: { model: 'tip_payouts', key: 'id' } },
-  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } }
+  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } },
+  // Gateway reconciliation — what Razorpay actually captured for this order.
+  captured_amount_paise: { type: DataTypes.INTEGER },
+  gateway_fee_paise: { type: DataTypes.INTEGER },
+  gateway_tax_paise: { type: DataTypes.INTEGER },
+  gateway_status: { type: DataTypes.STRING(20) },   // captured | authorized | failed | refunded …
+  gateway_method: { type: DataTypes.STRING(20) },   // upi | card | netbanking | wallet …
+  failure_reason: { type: DataTypes.STRING(255) },
+  // Money arrived but was NOT credited automatically (captured amount ≠ tip
+  // amount, or a second payment for an already-tipped visit). Finance
+  // resolves it (usually a refund) from the admin panel.
+  needs_review: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  review_reason: { type: DataTypes.STRING(255) },
+  // Real gateway refund (decision 9b: only before the tip is paid out).
+  refund_id: { type: DataTypes.STRING(64) },
+  refund_status: { type: DataTypes.STRING(20) },    // requested | pending | processed | failed
+  refund_amount_paise: { type: DataTypes.INTEGER },
+  refunded_at: { type: DataTypes.DATE }
 }, { tableName: 'tips', underscored: true });
 
 // ─── PRODUCT ZONE PRICE ───────────────────────────────────────────────────────
