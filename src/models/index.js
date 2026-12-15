@@ -69,7 +69,11 @@ const GardenerProfile = sequelize.define('GardenerProfile', {
   tnc_version: { type: DataTypes.STRING(20) },
   tnc_accepted_at: { type: DataTypes.DATE },
   fee_status: { type: DataTypes.ENUM('unpaid', 'partial', 'paid', 'waived'), defaultValue: 'unpaid' },
-  fee_paid_paise: { type: DataTypes.INTEGER, defaultValue: 0 }
+  fee_paid_paise: { type: DataTypes.INTEGER, defaultValue: 0 },
+  // Policy 5.7: offers paused pending ops review (3rd cancellation in a month,
+  // or a manual ops pause). NULL = receiving offers. Cleared only by ops.
+  offers_paused_at: { type: DataTypes.DATE },
+  offers_paused_reason: { type: DataTypes.STRING(255) }
 }, { tableName: 'gardener_profiles' });
 
 // ─── GARDENER CONSENT LOG (policy 12a.5) ─────────────────────────────────────
@@ -399,8 +403,58 @@ const DispatchOffer = sequelize.define('DispatchOffer', {
   reminded_at: { type: DataTypes.DATE },               // halfway "expiring soon" push sent
   distance_km: { type: DataTypes.DECIMAL(6, 2) },      // null = no coordinates, zone-roster fallback
   score: { type: DataTypes.DECIMAL(8, 4) },
-  policy_version: { type: DataTypes.INTEGER }
+  policy_version: { type: DataTypes.INTEGER },
+  // Notification result per offer (policy 12c.6): push = sent | failed | no_token;
+  // fallback = WhatsApp/SMS result when the push could not be delivered.
+  push_status: { type: DataTypes.STRING(20) },
+  push_error: { type: DataTypes.STRING(255) },
+  fallback_status: { type: DataTypes.STRING(20) },
+  // Cancellation after acceptance (policy 5.7). A verified emergency, or a
+  // release because the customer moved the visit, never counts as a warning.
+  cancel_reason: { type: DataTypes.STRING(300) },
+  emergency_status: { type: DataTypes.ENUM('claimed', 'verified', 'rejected') },
+  emergency_note: { type: DataTypes.STRING(300) },
+  emergency_reviewed_by: { type: DataTypes.INTEGER },
+  emergency_reviewed_at: { type: DataTypes.DATE },
+  cancel_exempt: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false }
 }, { tableName: 'dispatch_offers', underscored: true });
+
+// ─── CUSTOMER CONTACT ATTEMPT ─────────────────────────────────────────────────
+// Logged by the gardener at the door when the customer can't be reached. The
+// customer-no-show rule (policy 4.4 + dispatch spec §8) needs the wait period
+// AND the required number of attempts before the visit can be closed as
+// customer_no_show.
+const ContactAttempt = sequelize.define('ContactAttempt', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  channel: { type: DataTypes.STRING(20), allowNull: false },   // call | whatsapp | sms | doorbell | in_app
+  note: { type: DataTypes.STRING(300) }
+}, { tableName: 'booking_contact_attempts', underscored: true, indexes: [{ fields: ['booking_id'] }] });
+
+// ─── GARDENER NO-SHOW (policy 5.7 conduct breach; founder decision 7) ─────────
+// An accepted job the gardener neither started travel for nor arrived at by
+// start + grace (or that ops marked). No money is deducted. Counted no-shows in
+// a rolling window escalate: 1st warning, 2nd offers paused, 3rd SUSPENDED
+// pending a hearing. 'excused' rows never count.
+const GardenerNoShow = sequelize.define('GardenerNoShow', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false },
+  detected_by: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'system' }, // system | ops
+  scheduled_start: { type: DataTypes.DATE },
+  note: { type: DataTypes.STRING(300) },
+  status: { type: DataTypes.ENUM('counted', 'excused'), allowNull: false, defaultValue: 'counted' },
+  action: { type: DataTypes.STRING(20) },                 // warning | offers_paused | suspended
+  prior_engagement_status: { type: DataTypes.STRING(12) },
+  reviewed_by: { type: DataTypes.INTEGER },
+  reviewed_at: { type: DataTypes.DATE },
+  review_note: { type: DataTypes.STRING(300) },
+  hearing_outcome: { type: DataTypes.STRING(12) },        // reinstated | terminated
+  hearing_note: { type: DataTypes.STRING(500) },
+  hearing_by: { type: DataTypes.INTEGER },
+  hearing_at: { type: DataTypes.DATE }
+}, { tableName: 'gardener_no_shows', underscored: true, indexes: [{ fields: ['gardener_id', 'created_at'] }, { unique: true, fields: ['booking_id', 'gardener_id'] }] });
 
 // ─── SERVICE ZONE ─────────────────────────────────────────────────────────────
 const ServiceZone = sequelize.define('ServiceZone', {
@@ -555,7 +609,9 @@ const Booking = sequelize.define('Booking', {
   // Distinguishes "Book Now" from scheduled on-demand bookings.
   is_instant: { type: DataTypes.BOOLEAN, defaultValue: false },
   status: {
-    type: DataTypes.ENUM('pending', 'assigned', 'en_route', 'arrived', 'in_progress', 'completed', 'cancelled', 'failed'),
+    // customer_no_show: gardener arrived, waited and made the required contact
+    // attempts (policy 4.4) — distinct from 'failed' (visit could not be done).
+    type: DataTypes.ENUM('pending', 'assigned', 'en_route', 'arrived', 'in_progress', 'completed', 'cancelled', 'failed', 'customer_no_show'),
     defaultValue: 'pending'
   },
   scheduled_date: { type: DataTypes.DATEONLY, allowNull: false },
@@ -619,7 +675,11 @@ const Booking = sequelize.define('Booking', {
   // were out; unassigned = all waves exhausted, ops escalation.
   dispatch_state: { type: DataTypes.ENUM('queued', 'offering', 'assigned', 'manual', 'unassigned') },
   dispatch_started_at: { type: DataTypes.DATE },
-  dispatch_alerted_at: { type: DataTypes.DATE }        // ops "taking too long" alert sent
+  dispatch_alerted_at: { type: DataTypes.DATE },       // ops "taking too long" alert sent
+  // One-shot alert markers { key: ISO time } so each dispatch/visit alert goes
+  // out once: customer_30m, ops_urgent, ops_failed_offers, gardener_1h,
+  // ops_no_travel, gardener_wait_over, ops_arrived_stuck.
+  dispatch_alerts: { type: DataTypes.JSON }
 }, { tableName: 'bookings' });
 
 // ─── BOOKING TIME ADDON ───────────────────────────────────────────────────────
@@ -1682,6 +1742,9 @@ Booking.hasMany(BookingTracking, { foreignKey: 'booking_id', as: 'tracking' });
 Booking.hasMany(DispatchOffer, { foreignKey: 'booking_id', as: 'dispatchOffers' });
 DispatchOffer.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 DispatchOffer.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
+Booking.hasMany(ContactAttempt, { foreignKey: 'booking_id', as: 'contactAttempts', constraints: false });
+GardenerNoShow.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
+GardenerNoShow.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener', constraints: false });
 GardenerEarning.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 GardenerEarning.belongsTo(GardenerStatement, { foreignKey: 'statement_id', as: 'statement' });
 GardenerStatement.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
@@ -1936,6 +1999,8 @@ module.exports = {
   Attendance,
   LeaveRequest,
   Escalation,
-  ChecklistTemplate
+  ChecklistTemplate,
+  ContactAttempt,
+  GardenerNoShow
 };
 

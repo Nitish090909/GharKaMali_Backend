@@ -57,7 +57,9 @@ const DEFAULT_POLICY = {
   },
   // Wave dispatch (ruling 15 Dec 2026: waves win over one-at-a-time):
   // wave 1 = top `wave_size` ranked gardeners, wave 2 = next `wave_size`,
-  // wave 3 = all remaining eligible. First acceptance wins, atomically.
+  // wave 3 = all remaining eligible within expanded_radius_km (policy 5.5:
+  // widen 5 → 8 km and re-broadcast), then ops escalation. First acceptance
+  // wins, atomically. Straight-line distance; ranking is the strict 5.4 order.
   dispatch: {
     wave_size: 5,
     waves: 3,
@@ -73,8 +75,34 @@ const DEFAULT_POLICY = {
     // Visits one gardener can take in a 9–6 day; drives the availability
     // check customers see before paying for a monthly plan.
     daily_visit_capacity: 6,
-    // Ranking weights (sum need not be 100; normalised at use).
+    // RETIRED (founder decision 6, 16 Dec 2026): ranking is now the strict
+    // policy 5.4 order — 1-km distance band, then rating, then longest wait
+    // since last job. Kept only so saved configs / the admin form still load.
     rank_weights: { proximity: 35, cluster: 25, quality: 20, reliability: 10, fairness: 10 },
+    distance_band_km: 1,              // 5.4: nearest first in 1-km bands
+    // Subscription / admin visits enter dispatch this many days before the
+    // visit (one-time bookings are dispatched as soon as they are paid).
+    lead_days: 3,
+    // Travel buffer between two jobs (Dispatch spec §4 / policy 5.3).
+    travel_buffer_minutes: 45,
+    travel_buffer_same_society_minutes: 30,
+    same_society_km: 0.3,             // two addresses this close = same society
+    // Ops alerts (policy 5.5.1): at once when a job starting within this many
+    // hours has no gardener; otherwise after this many failed offers.
+    urgent_alert_hours: 2,
+    failed_offers_alert: 3,
+    // Customer no-show (policy 4.4 + dispatch spec §8): wait at the door, then
+    // the required contact attempts, before the visit can close as no-show.
+    customer_wait_minutes: 15,
+    customer_contact_attempts: 3,
+    // Gardener-side job alerts (dispatch spec §14).
+    gardener_prompt_minutes: 60,      // "your job starts in 1 hour" prompt
+    no_travel_alert_minutes: 15,      // ops alert if travel not started by then
+    // Gardener no-show (policy 5.7, founder decision 7): not travelling and not
+    // arrived by start + grace → re-dispatch + conduct record (no money).
+    no_show_grace_minutes: 15,
+    no_show_window_days: 90,
+    arrived_stuck_minutes: 45,        // ops alert: arrived, visit not started
   },
   rating: {
     window_days: 90,
@@ -110,6 +138,7 @@ const MUST_BE_POSITIVE = new Set([
   'dispatch.wave_size', 'dispatch.waves', 'dispatch.window_minutes_near',
   'dispatch.window_minutes_far', 'dispatch.near_threshold_hours',
   'dispatch.radius_km', 'dispatch.expanded_radius_km', 'dispatch.daily_visit_capacity',
+  'dispatch.distance_band_km', 'dispatch.customer_contact_attempts', 'dispatch.no_show_window_days',
   'day.day_rate_paise', 'day.milestone_days', 'day.overtime_block_minutes',
   'fees.registration_fee_paise', 'rating.window_days', 'rating.min_ratings',
 ]);
