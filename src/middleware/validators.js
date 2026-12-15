@@ -343,7 +343,7 @@ const address = {
 const admin = {
   supervisor: [
     name('name'), phone(), email(),
-    text('password', { min: 6, max: 128, optional: true }),
+    text('password', { min: 8, max: 128, optional: true }),
   ],
   plan: [
     text('name', { min: 2, max: 100 }),

@@ -52,6 +52,12 @@ const loginLimiter = rateLimit({
 app.use('/api/auth/admin-login', loginLimiter);
 app.use('/api/auth/verify-otp',  loginLimiter);
 app.use('/api/auth/gardener-login', loginLimiter);
+// Own counter, so a few invite attempts don't eat the person's login quota.
+app.use('/api/auth/accept-invite', rateLimit({
+  windowMs: 15 * 60 * 1000, max: 10,
+  standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Too many attempts — try again in 15 minutes' },
+}));
 
 // Strict on payment initiation — prevents abuse / abandoned-cart spam
 const paymentLimiter = rateLimit({
@@ -150,6 +156,31 @@ sequelize.authenticate()
     const { ensureSchema } = require('./config/ensureSchema');
     return ensureSchema(sequelize)
       .catch(err => console.error('⚠️  ensureSchema failed (continuing anyway):', err.message));
+  })
+  .then(async () => {
+    // Security wave: load custom panel roles (panel_roles table) into the live
+    // PANEL_ROLES list, and backfill leads.assigned_to_id from the legacy
+    // name-only ownership (sales lead scoping is by id now). Idempotent: only
+    // rows with a name and no id are touched.
+    try { await require('./services/rbac.service').loadCustomRoles(); }
+    catch (e) { console.error('[rbac] custom role load failed (continuing):', e.message); }
+    try {
+      const { Lead, User } = require('./models');
+      const { Op } = require('sequelize');
+      const names = (await Lead.findAll({
+        where: { assigned_to_id: null, assigned_to_name: { [Op.ne]: null } },
+        attributes: ['assigned_to_name'], group: ['assigned_to_name'], raw: true,
+      })).map((r) => r.assigned_to_name).filter(Boolean);
+      let n = 0;
+      for (const name of names) {
+        const u = await User.findOne({
+          where: { name, role: { [Op.notIn]: ['customer', 'gardener'] } },
+          order: [['is_active', 'DESC'], ['id', 'ASC']], attributes: ['id'],
+        });
+        if (u) n += (await Lead.update({ assigned_to_id: u.id }, { where: { assigned_to_name: name, assigned_to_id: null } }))[0] || 0;
+      }
+      if (n) console.log(`[leads] backfilled assigned_to_id on ${n} lead(s)`);
+    } catch (e) { console.error('[leads] assigned_to_id backfill failed (continuing):', e.message); }
   })
   .then(() => require('./services/privateFiles.service').migrateLegacy()
     // ID proofs / KYC documents → private storage (nginx serves /uploads publicly).
