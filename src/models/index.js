@@ -588,6 +588,19 @@ const Booking = sequelize.define('Booking', {
   // Coupon applied at booking. total_amount is stored POST-discount.
   coupon_code: { type: DataTypes.STRING(40) },
   discount_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  // Dec 2026 pricing (slab table, coupon BEFORE GST, per-line tax in
+  // pricing_snapshot.lines). false = priced by the older engine, where the
+  // coupon came off the GST-inclusive total — invoices branch on this.
+  coupon_pre_tax: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  // What was booked (config/serviceTypes.js slug). Picks the SAC on the
+  // invoice (landscape design / setups = 998328) and, for pest control, the
+  // catalogue price instead of the plant slab. NULL = gardening visit.
+  service_type: { type: DataTypes.STRING(50), allowNull: true },
+  // Store products (plants, pots, stands) bought with the visit, pre-GST.
+  product_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  // Booking-specific surcharge change proposed by ops; the customer must
+  // accept it before paying. { status, before_total, after_total, snapshot, ... }
+  price_revision: { type: DataTypes.JSON, allowNull: true },
   payment_status: { type: DataTypes.ENUM('pending', 'paid', 'refunded'), defaultValue: 'pending' },
   before_image: { type: DataTypes.STRING(500) },
   after_image: { type: DataTypes.STRING(500) },
@@ -865,7 +878,19 @@ const AddOnService = sequelize.define('AddOnService', {
   duration_mins: { type: DataTypes.INTEGER, defaultValue: 30 },
   icon: { type: DataTypes.STRING(10), defaultValue: '🌿' },
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true },
-  category: { type: DataTypes.STRING(50) }
+  category: { type: DataTypes.STRING(50) },
+  // Service-specific terms shown before the customer proceeds (Booking FINAL §3).
+  terms: { type: DataTypes.TEXT, allowNull: true },
+  // Stable key the booking flow looks up (e.g. 'pest_control').
+  service_key: { type: DataTypes.STRING(40), allowNull: true },
+  // Price when booked as a standalone service (service_type on the booking);
+  // NULL = same as the add-on price.
+  standalone_price: { type: DataTypes.DECIMAL(10, 2), allowNull: true },
+  max_quantity: { type: DataTypes.INTEGER, allowNull: true },   // NULL = 10
+  unit: { type: DataTypes.STRING(20), allowNull: true },         // e.g. 'Visit', 'Pack'
+  // GST master: SAC/HSN + rate for this line (NULL = gardening SAC at 18%).
+  hsn_code: { type: DataTypes.STRING(10), allowNull: true },
+  gst_rate: { type: DataTypes.INTEGER, allowNull: true }
 }, { tableName: 'addon_services' });
 
 // ─── BOOKING ADD-ON ───────────────────────────────────────────────────────────
@@ -892,6 +917,10 @@ const Geofence = sequelize.define('Geofence', {
   // rate for each quantity interval on top of it; vermicompost_prices holds
   // this zone's 1/5/10 kg add-on prices. NULL tables fall back to the spec
   // defaults. The old price_per_plant DB column sits unused.
+  // Dec 2026: one-time visits are priced from plant_price_slabs (exact price
+  // per plant-count range; NULL = the approved default table). base_price and
+  // plant_rate_intervals are kept for history only — nothing prices from them.
+  plant_price_slabs: { type: DataTypes.JSON, allowNull: true },
   base_price: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
   plant_rate_intervals: { type: DataTypes.JSON, allowNull: true },
   vermicompost_prices: { type: DataTypes.JSON, allowNull: true },
@@ -920,6 +949,7 @@ const ProductCategory = sequelize.define('ProductCategory', {
   // product's own gst_rate in the category (Plants 0%, Pots 18%); NULL means
   // each product keeps its individually-set rate.
   gst_rate: { type: DataTypes.INTEGER, allowNull: true },
+  hsn_code: { type: DataTypes.STRING(10), allowNull: true },   // default HSN for its products
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true }
 }, { tableName: 'product_categories' });
 
@@ -961,6 +991,9 @@ const Product = sequelize.define('Product', {
   faqs: { type: DataTypes.JSON },
   tags: { type: DataTypes.JSON },
   gst_rate: { type: DataTypes.INTEGER, defaultValue: 0 }, // 0, 12, or 18
+  // GST master HSN. When set and the master row carries a rate, that rate
+  // wins over the category/product rate (services/hsnMaster.service.js).
+  hsn_code: { type: DataTypes.STRING(10), allowNull: true },
   available_geofence_ids: { type: DataTypes.JSON, defaultValue: null }
 }, { tableName: 'products' });
 
@@ -992,7 +1025,9 @@ const Order = sequelize.define('Order', {
   billing_gstin: { type: DataTypes.STRING(20) },
   billing_business_name: { type: DataTypes.STRING(200) },
   coupon_code: { type: DataTypes.STRING(40) },
-  discount_amount: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 }
+  discount_amount: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },
+  // true = coupon taken off BEFORE GST (Dec 2026); false = legacy post-GST.
+  coupon_pre_tax: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false }
 }, { tableName: 'orders' });
 
 // ─── COUPON ───────────────────────────────────────────────────────────────────
@@ -1227,6 +1262,55 @@ const PricingAudit = sequelize.define('PricingAudit', {
   actor_id: { type: DataTypes.INTEGER },
 }, { tableName: 'pricing_audits', underscored: true, indexes: [{ fields: ['entity_type', 'entity_id'] }, { fields: ['zone_id'] }] });
 PricingAudit.belongsTo(User, { foreignKey: 'actor_id', as: 'actor', constraints: false });
+
+// Store products (plants, pots, stands) bought together with a one-time visit
+// (Booking FINAL §1 stage 2). Priced and taxed as their own invoice lines;
+// stock is decremented when the booking is paid (stock_state pending →
+// committed) and handed back if a paid booking is cancelled (→ released).
+// An unpaid booking never touched stock (pending → void on cancel/abandon).
+const BookingProduct = sequelize.define('BookingProduct', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false },
+  product_id: { type: DataTypes.INTEGER, allowNull: false },
+  name: { type: DataTypes.STRING(200), allowNull: false },          // snapshot
+  quantity: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+  unit_price: { type: DataTypes.DECIMAL(10, 2), allowNull: false },  // pre-GST, zone markup included
+  line_total: { type: DataTypes.DECIMAL(10, 2), allowNull: false },  // unit_price × quantity
+  gst_rate: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  hsn_code: { type: DataTypes.STRING(10), allowNull: true },
+  stock_state: { type: DataTypes.ENUM('pending', 'committed', 'short', 'released', 'void'), allowNull: false, defaultValue: 'pending' },
+}, { tableName: 'booking_products', underscored: true, indexes: [{ fields: ['booking_id'] }] });
+
+// Pincode / locality → service zone (Pricing Spec §10). Used when the map
+// pin is missing or disagrees with the address, and for the public
+// serviceability check. A pincode split between zones needs a locality.
+const ZonePincode = sequelize.define('ZonePincode', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  pincode: { type: DataTypes.STRING(6), allowNull: false },
+  locality: { type: DataTypes.STRING(120), allowNull: true },
+  geofence_id: { type: DataTypes.INTEGER, allowNull: false },
+  is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  created_by: { type: DataTypes.INTEGER },
+}, { tableName: 'zone_pincodes', underscored: true, indexes: [{ fields: ['pincode'] }, { fields: ['geofence_id'] }] });
+
+// GST / HSN / SAC master (admin-editable). Every invoice line takes its code
+// from here: services via applies_to keys ('service:<slug>', 'service:default'),
+// vermicompost via 'goods:vermicompost', products via their own hsn_code (or
+// the category's). keywords = last-resort product-name match (logged).
+// gst_rate NULL = the code carries no fixed rate (product/category rate used).
+const HsnMaster = sequelize.define('HsnMaster', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  code: { type: DataTypes.STRING(10), allowNull: false, unique: true },
+  description: { type: DataTypes.STRING(200), allowNull: false },
+  kind: { type: DataTypes.ENUM('goods', 'service'), allowNull: false, defaultValue: 'goods' },
+  gst_rate: { type: DataTypes.INTEGER, allowNull: true },
+  unit: { type: DataTypes.STRING(20), allowNull: true },
+  keywords: { type: DataTypes.TEXT, allowNull: true },     // comma-separated
+  applies_to: { type: DataTypes.TEXT, allowNull: true },   // comma-separated keys
+  sort_order: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 100 },
+  is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  updated_by: { type: DataTypes.INTEGER },
+}, { tableName: 'hsn_master', underscored: true });
 
 const SystemSetting = sequelize.define('SystemSetting', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -1746,6 +1830,10 @@ SLABreach.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 BookingAddOn.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 BookingAddOn.belongsTo(AddOnService, { foreignKey: 'addon_id', as: 'addon' });
 Booking.hasMany(BookingAddOn, { foreignKey: 'booking_id', as: 'addons' });
+BookingProduct.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking', constraints: false });
+BookingProduct.belongsTo(Product, { foreignKey: 'product_id', as: 'product', constraints: false });
+Booking.hasMany(BookingProduct, { foreignKey: 'booking_id', as: 'products', constraints: false });
+ZonePincode.belongsTo(Geofence, { foreignKey: 'geofence_id', as: 'zone', constraints: false });
 
 BookingTimeAddon.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 BookingTimeAddon.belongsTo(User, { foreignKey: 'requested_by', as: 'requester' });
@@ -1881,6 +1969,9 @@ module.exports = {
   OrderItem,
   AddOnService,
   BookingAddOn,
+  BookingProduct,
+  ZonePincode,
+  HsnMaster,
   BookingTimeAddon,
   SLAConfig,
   SLABreach,
