@@ -13,6 +13,7 @@ const shopCtrl = require('../controllers/shop.controller');
 const taglineCtrl = require('../controllers/tagline.controller');
 const bannerCtrl = require('../controllers/banner.controller');
 const engagementCtrl = require('../controllers/gardenerEngagement.controller');
+const dispatchCtrl = require('../controllers/dispatch.controller');
 const fieldCtrl = require('../controllers/field.controller');
 const { dateRangeWhere } = require('../utils/dateRange');
 
@@ -2020,6 +2021,14 @@ router.patch('/admin/gardeners/:id/engagement', authenticate, authorize('admin')
 router.get('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.getFeeLedger);
 router.post('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.recordFee);
 
+// ─── WAVE DISPATCH (job offers in ranked waves; first accept wins) ───────────
+router.get('/gardener/offers', authenticate, authorize('gardener'), dispatchCtrl.myOffers);
+router.post('/gardener/offers/:id/accept', authenticate, authorize('gardener'), dispatchCtrl.acceptOffer);
+router.post('/gardener/offers/:id/decline', authenticate, authorize('gardener'), dispatchCtrl.declineOffer);
+router.post('/gardener/jobs/:bookingId/cancel', authenticate, authorize('gardener'), dispatchCtrl.cancelJob);
+router.get('/admin/dispatch', authenticate, authorize('admin', 'supervisor'), dispatchCtrl.monitor);
+router.post('/admin/dispatch/:bookingId/restart', authenticate, authorize('admin', 'supervisor'), dispatchCtrl.restart);
+
 router.get('/gardener/profile', authenticate, authorize('gardener'), async (req, res) => {
   try {
     const { GardenerProfile, User, Geofence, GardenerZone } = require('../models');
@@ -2385,6 +2394,11 @@ router.patch('/admin/bookings/:id/reassign', authenticate, authorize('admin', 's
 
     const oldGardenerId = booking.gardener_id;
     await booking.update({ gardener_id, status: 'assigned', assigned_at: new Date(), reassignment_reason: reason || 'Manual reassignment by admin' });
+
+    // If the wave dispatch engine had offers out for this booking, pull them
+    // back — ops assignment wins ("Job no longer available" to the rest).
+    require('../services/dispatch.service').revokeOpenOffers(booking.id, { manual: true })
+      .catch(e => console.error('[dispatch] revoke on manual assign failed:', e.message));
 
     // Notify gardeners via Push & WhatsApp
     const { sendWhatsApp } = require('../services/otp.service');

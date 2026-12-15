@@ -136,6 +136,13 @@ const STATEMENTS = [
   'ALTER TABLE subscriptions ADD COLUMN planned_dates JSON NULL',
   'ALTER TABLE subscriptions ADD COLUMN weekend_surcharge DECIMAL(10,2) NOT NULL DEFAULT 0',
   'ALTER TABLE subscriptions ADD COLUMN plan_snapshot JSON NULL',
+
+  // Wave dispatch engine (dispatch_offers table itself is created by sync()).
+  "ALTER TABLE bookings ADD COLUMN dispatch_state ENUM('queued','offering','assigned','manual','unassigned') NULL",
+  'ALTER TABLE bookings ADD COLUMN dispatch_started_at DATETIME NULL',
+  'ALTER TABLE bookings ADD COLUMN dispatch_alerted_at DATETIME NULL',
+  // 'dispatched' logs every dispatch-engine lifecycle event (details in meta).
+  "ALTER TABLE booking_logs MODIFY COLUMN event_type ENUM('created','assigned','en_route','arrived','otp_sent','otp_accepted','in_progress','completed','cancelled','failed','reassigned','rescheduled','dispatched') NOT NULL",
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

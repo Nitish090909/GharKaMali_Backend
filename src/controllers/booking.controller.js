@@ -381,38 +381,15 @@ exports.createBooking = async (req, res) => {
           if (g && await isGardenerFreeAtSlot(preferred_gardener_id)) gardener_id = preferred_gardener_id;
         }
 
-        // 2. Auto-assign: find best available gardener assigned to this geofence
+        // 2. No preferred gardener (or they're busy): the booking is created
+        // unassigned and the wave dispatch engine offers it to ranked gardeners
+        // who accept it themselves (Dispatch Spec, 15 Dec ruling). We only
+        // sanity-check that the zone has gardeners at all.
         if (!gardener_id) {
-          const zoneAssignments = await GardenerZone.findAll({ where: { geofence_id: activeZoneId }, attributes: ['gardener_id'], transaction: t });
-          const zoneGardenerIds = zoneAssignments.map(gz => gz.gardener_id);
-
-          if (zoneGardenerIds.length === 0) {
+          const zoneGardenerCount = await GardenerZone.count({ where: { geofence_id: activeZoneId }, transaction: t });
+          if (zoneGardenerCount === 0) {
             const e = new Error('No gardeners are available in your area. Please try again later or contact support.');
             e.httpStatus = 400;
-            throw e;
-          }
-
-          // Find available gardeners in zone, ordered by rating desc
-          const candidates = await GardenerProfile.findAll({
-            where: { user_id: { [Op.in]: zoneGardenerIds }, is_available: true },
-            include: [{ model: User, as: 'user', where: { is_active: true, is_approved: true, role: 'gardener' } }],
-            order: [['rating', 'DESC']],
-            transaction: t
-          });
-
-          for (const candidate of candidates) {
-            if (await isGardenerFreeAtSlot(candidate.user_id)) {
-              gardener_id = candidate.user_id;
-              break;
-            }
-          }
-
-          if (!gardener_id) {
-            const e = new Error(is_instant
-              ? 'No gardener is free for an instant visit right now. Please schedule a later slot.'
-              : 'No gardener is available for the selected date and time slot. Please choose a different slot.');
-            e.httpStatus = 409;
-            e.noInstantSlot = !!is_instant;
             throw e;
           }
         }
@@ -508,6 +485,14 @@ exports.createBooking = async (req, res) => {
     await logBookingEvent(booking.id, 'created', req.user.id, 'customer', { zone_id: activeZoneId, payment_method: payment_method || 'online', surge_multiplier: surge, ...(appliedCoupon ? { coupon_code: appliedCoupon.code, discount_amount: discountAmount } : {}) }, `Booking ${booking.booking_number} created`);
     if (gardener_id) {
       await logBookingEvent(booking.id, 'assigned', null, 'system', { gardener_id }, 'Auto-assigned to gardener');
+    }
+
+    // Wave dispatch: wallet bookings are paid right now, so unassigned ones go
+    // to the offer engine immediately. Online bookings are dispatched from
+    // fulfillEntity once Razorpay confirms the payment.
+    if (!gardener_id && payment_method === 'wallet') {
+      require('../services/dispatch.service').startDispatch(booking.id)
+        .catch(e => console.error('[dispatch] start after wallet booking failed:', e.message));
     }
 
     // Send WhatsApp notification
@@ -1075,6 +1060,10 @@ exports.cancelBooking = async (req, res) => {
     }
 
     await booking.update({ status: 'cancelled', cancellation_reason: reason });
+
+    // Pull back any dispatch offers still sitting in gardener apps.
+    require('../services/dispatch.service').revokeOpenOffers(booking.id)
+      .catch(e => console.error('[dispatch] revoke on cancel failed:', e.message));
 
     await logBookingEvent(booking.id, 'cancelled', req.user.id, req.user.role, { reason }, `Booking cancelled: ${reason || 'No reason'}`);
 

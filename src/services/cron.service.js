@@ -329,3 +329,15 @@ cron.schedule('0 * * * *', async () => {
     console.error('[CRON] SLA check error:', err.message);
   }
 });
+
+// ── Wave dispatch tick — every minute ────────────────────────────────────────
+// Expires overdue offers, advances waves, starts queued bookings at working
+// hours, sends halfway reminders and raises ops alerts. Internally guarded
+// against overlapping runs.
+cron.schedule('* * * * *', async () => {
+  try {
+    await require('./dispatch.service').tick();
+  } catch (err) {
+    console.error('[CRON] Dispatch tick error:', err.message);
+  }
+});

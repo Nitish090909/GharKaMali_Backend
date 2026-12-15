@@ -134,7 +134,13 @@ async function entityAmount(type, id) {
 
 // Mark a single entity paid/active.
 async function fulfillEntity(type, id) {
-  if (type === 'booking') await Booking.update({ payment_status: 'paid' }, { where: { id } });
+  if (type === 'booking') {
+    await Booking.update({ payment_status: 'paid' }, { where: { id } });
+    // Paid on-demand bookings without a gardener enter wave dispatch now (the
+    // engine itself no-ops for assigned/subscription/closed bookings).
+    try { await require('../services/dispatch.service').startDispatch(id); }
+    catch (e) { console.error('[dispatch] start at fulfilment failed:', e.message); }
+  }
   else if (type === 'subscription') {
     await Subscription.update({ status: 'active' }, { where: { id } });
     // Matrix subscriptions carry their generated first-month dates — create

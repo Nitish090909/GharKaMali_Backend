@@ -105,6 +105,31 @@ const GardenerFeeLedger = sequelize.define('GardenerFeeLedger', {
   recorded_by_name: { type: DataTypes.STRING(100) }
 }, { tableName: 'gardener_fee_ledger', underscored: true });
 
+// ─── DISPATCH OFFER ───────────────────────────────────────────────────────────
+// One row per job offer pushed to one gardener during wave dispatch. A booking
+// accumulates offers across waves (1..N within a round) and rounds (a round
+// restarts after a gardener cancels an accepted job). Status lifecycle:
+//   offered → accepted | declined | expired | revoked (sibling lost / ops assigned)
+//   accepted → cancelled (gardener backed out after accepting)
+const DispatchOffer = sequelize.define('DispatchOffer', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'bookings', key: 'id' } },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  round: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+  wave: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+  status: {
+    type: DataTypes.ENUM('offered', 'accepted', 'declined', 'expired', 'revoked', 'cancelled'),
+    allowNull: false, defaultValue: 'offered'
+  },
+  offered_at: { type: DataTypes.DATE },
+  expires_at: { type: DataTypes.DATE },
+  responded_at: { type: DataTypes.DATE },
+  reminded_at: { type: DataTypes.DATE },               // halfway "expiring soon" push sent
+  distance_km: { type: DataTypes.DECIMAL(6, 2) },      // null = no coordinates, zone-roster fallback
+  score: { type: DataTypes.DECIMAL(8, 4) },
+  policy_version: { type: DataTypes.INTEGER }
+}, { tableName: 'dispatch_offers', underscored: true });
+
 // ─── SERVICE ZONE ─────────────────────────────────────────────────────────────
 const ServiceZone = sequelize.define('ServiceZone', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -254,7 +279,14 @@ const Booking = sequelize.define('Booking', {
   checkout_latitude: { type: DataTypes.DECIMAL(10, 8) },
   checkout_longitude: { type: DataTypes.DECIMAL(11, 8) },
   checkin_distance_m: { type: DataTypes.INTEGER },
-  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } }
+  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } },
+  // Wave dispatch engine. NULL = never dispatched (admin/preferred/subscription
+  // bookings). queued = waiting for working hours; offering = offers out;
+  // assigned = a gardener accepted; manual = ops assigned by hand while offers
+  // were out; unassigned = all waves exhausted, ops escalation.
+  dispatch_state: { type: DataTypes.ENUM('queued', 'offering', 'assigned', 'manual', 'unassigned') },
+  dispatch_started_at: { type: DataTypes.DATE },
+  dispatch_alerted_at: { type: DataTypes.DATE }        // ops "taking too long" alert sent
 }, { tableName: 'bookings' });
 
 // ─── BOOKING TIME ADDON ───────────────────────────────────────────────────────
@@ -734,7 +766,7 @@ const BookingLog = sequelize.define('BookingLog', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   booking_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'bookings', key: 'id' } },
   event_type: {
-    type: DataTypes.ENUM('created', 'assigned', 'en_route', 'arrived', 'otp_sent', 'otp_accepted', 'in_progress', 'completed', 'cancelled', 'failed', 'reassigned', 'rescheduled'),
+    type: DataTypes.ENUM('created', 'assigned', 'en_route', 'arrived', 'otp_sent', 'otp_accepted', 'in_progress', 'completed', 'cancelled', 'failed', 'reassigned', 'rescheduled', 'dispatched'),
     allowNull: false
   },
   actor_id: { type: DataTypes.INTEGER, references: { model: 'users', key: 'id' } },
@@ -1310,6 +1342,9 @@ Booking.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 Booking.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subscription' });
 Booking.belongsTo(ServiceZone, { foreignKey: 'zone_id', as: 'zone' });
 Booking.hasMany(BookingTracking, { foreignKey: 'booking_id', as: 'tracking' });
+Booking.hasMany(DispatchOffer, { foreignKey: 'booking_id', as: 'dispatchOffers' });
+DispatchOffer.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
+DispatchOffer.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
 
 Subscription.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
 Subscription.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
@@ -1458,6 +1493,7 @@ ManualInvoice.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 ManualInvoice.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subscription' });
 
 module.exports = {
+  DispatchOffer,
   ManualInvoice,
   InvoiceCounter,
   IssuedInvoice,

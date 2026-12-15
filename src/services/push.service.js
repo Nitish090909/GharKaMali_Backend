@@ -134,6 +134,18 @@ const notify = {
       `Your booking ${bookingNumber} has been cancelled.`,
       { type: 'booking_cancelled', booking_number: bookingNumber }),
 
+  // Gardener-facing: a dispatch offer they can accept or decline in the app.
+  newJobOffer: (fcmToken, bookingNumber, area, date, time, distanceKm, minutes) =>
+    sendPush(fcmToken, '🌿 New Job Near You!',
+      `${date}${time ? ` ${time}` : ''} · ${area}${distanceKm != null ? ` · ~${distanceKm} km` : ''}. Accept within ${minutes} min.`,
+      { type: 'dispatch_offer', booking_number: bookingNumber }),
+
+  // Gardener-facing: half the offer window is gone.
+  offerExpiring: (fcmToken, bookingNumber, minutesLeft) =>
+    sendPush(fcmToken, '⏳ Offer Expiring Soon',
+      `Your job offer expires in ~${minutesLeft} min. Accept it before it goes to another gardener.`,
+      { type: 'dispatch_offer_reminder', booking_number: bookingNumber }),
+
   // Free-form push — thin wrapper for one-off messages.
   custom: (fcmToken, title, body, data = {}) => sendPush(fcmToken, title, body, data),
 };

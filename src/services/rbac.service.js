@@ -48,7 +48,7 @@ const MODULES = [
   { key: 'dashboard',     label: 'Dashboard & Search',        prefixes: ['dashboard', 'search'] },
   { key: 'analytics',     label: 'Analytics & Reports',       prefixes: ['analytics', 'reports', 'utilization'] },
   { key: 'leads',         label: 'Leads',                     prefixes: ['leads'] },
-  { key: 'bookings',      label: 'Bookings',                  prefixes: ['bookings'] },
+  { key: 'bookings',      label: 'Bookings',                  prefixes: ['bookings', 'dispatch'] },
   { key: 'operations',    label: 'Field Ops & Attendance',    prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'attendance', 'leaves'] },
   { key: 'subscriptions', label: 'Subscriptions',             prefixes: ['subscriptions', 'manual-plans'] },
   { key: 'customers',     label: 'Customers & Plant History', prefixes: ['customers', 'plants'] },
