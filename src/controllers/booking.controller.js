@@ -495,10 +495,6 @@ exports.createBooking = async (req, res) => {
         .catch(e => console.error('[dispatch] start after wallet booking failed:', e.message));
     }
 
-    // Send WhatsApp notification
-    const customer = await User.findByPk(req.user.id);
-    await sendWhatsApp(customer.phone, templates.bookingConfirmed(customer.name, scheduled_date, scheduled_time || 'Morning'));
-
     // Notify finance for wallet bookings (paid immediately). Online (Razorpay)
     // bookings are reported from fulfillEntity once payment is verified, so they
     // are NOT emailed here to avoid duplicates / reporting unpaid bookings.
@@ -506,54 +502,9 @@ exports.createBooking = async (req, res) => {
       require('../services/financeMail').notifyBooking(booking.id, 'Wallet');
       // Paid in full → cashback applies exactly as for an online payment.
       require('../services/wallet.service').awardCashback(req.user.id, grandTotal, 'booking', booking.id);
-    }
-
-    // ── NOTIFY ─────────────────────────────────────────────────────────────
-    const notificationService = require('../services/notification.service');
-
-    // Notify Customer
-    await notificationService.notifyUser(req.user.id, {
-      title: '🌿 Booking Received',
-      body: `Your booking ${booking.booking_number} for ${scheduled_date} has been confirmed.`,
-      type: 'success',
-      data: { booking_id: booking.id }
-    });
-
-    // Notify Admin
-    await notificationService.notifyAdmins({
-      title: '🌿 New On-Demand Booking',
-      body: `Booking ${booking.booking_number} received from ${customer.name} for ${scheduled_date}.`,
-      type: 'info',
-      data: { booking_id: booking.id }
-    });
-
-    if (gardener_id) {
-      const g = await User.findByPk(gardener_id);
-      // Notify customer
-      if (customer.fcm_token) {
-        await notify.bookingAssigned(customer.fcm_token, booking.booking_number, g?.name || 'Gardener');
-      }
-
-      // Real-time notification to Customer about gardener assignment
-      await notificationService.notifyUser(customer.id, {
-        title: '👨‍🌾 Gardener Assigned',
-        body: `${g?.name || 'A gardener'} has been assigned to your booking ${booking.booking_number}.`,
-        type: 'info',
-        data: { booking_id: booking.id, gardener_name: g?.name }
-      });
-
-      // Notify gardener
-      if (g?.fcm_token) {
-        await notify.newJobAssigned(g.fcm_token, booking.booking_number, service_address, scheduled_date);
-      }
-
-      // Real-time notification to Gardener
-      await notificationService.notifyUser(gardener_id, {
-        title: '💼 New Job Assigned',
-        body: `You have been assigned a new job ${booking.booking_number} at ${service_address}.`,
-        type: 'info',
-        data: { booking_id: booking.id }
-      });
+      // Confirmation + gardener alerts go out only once the booking is paid:
+      // now for wallet, from fulfillEntity for online payments.
+      await announceBooking(booking.id);
     }
 
     const out = booking.get({ plain: true });
@@ -574,6 +525,56 @@ exports.createBooking = async (req, res) => {
     res.status(500).json({ success: false, message: err.message });
   }
 };
+
+// "Booking confirmed" messages to the customer, the admin alert, and — when a
+// preferred gardener was assigned — the gardener's "New job" alert. Called
+// only once the booking is PAID (wallet at creation; online from
+// payment.controller fulfillEntity), so abandoned payments never notify.
+async function announceBooking(bookingId) {
+  try {
+    const booking = await Booking.findByPk(bookingId);
+    if (!booking) return;
+    const customer = await User.findByPk(booking.customer_id);
+    if (!customer) return;
+    const { scheduled_date, scheduled_time, service_address, gardener_id } = booking;
+    const notificationService = require('../services/notification.service');
+
+    await sendWhatsApp(customer.phone, templates.bookingConfirmed(customer.name, scheduled_date, scheduled_time || 'Morning'));
+    await notificationService.notifyUser(customer.id, {
+      title: '🌿 Booking Confirmed',
+      body: `Your booking ${booking.booking_number} for ${scheduled_date} has been confirmed.`,
+      type: 'success',
+      data: { booking_id: booking.id }
+    });
+    await notificationService.notifyAdmins({
+      title: '🌿 New On-Demand Booking',
+      body: `Booking ${booking.booking_number} received from ${customer.name} for ${scheduled_date}.`,
+      type: 'info',
+      data: { booking_id: booking.id }
+    });
+
+    if (gardener_id && booking.status === 'assigned') {
+      const g = await User.findByPk(gardener_id);
+      if (customer.fcm_token) await notify.bookingAssigned(customer.fcm_token, booking.booking_number, g?.name || 'Gardener');
+      await notificationService.notifyUser(customer.id, {
+        title: '👨‍🌾 Gardener Assigned',
+        body: `${g?.name || 'A gardener'} has been assigned to your booking ${booking.booking_number}.`,
+        type: 'info',
+        data: { booking_id: booking.id, gardener_name: g?.name }
+      });
+      if (g?.fcm_token) await notify.newJobAssigned(g.fcm_token, booking.booking_number, service_address, scheduled_date);
+      await notificationService.notifyUser(gardener_id, {
+        title: '💼 New Job Assigned',
+        body: `You have been assigned a new job ${booking.booking_number} at ${service_address}.`,
+        type: 'info',
+        data: { booking_id: booking.id }
+      });
+    }
+  } catch (e) {
+    console.error('[booking] announce failed:', e.message);
+  }
+}
+exports.announceBooking = announceBooking;
 
 // Get customer bookings
 exports.getMyBookings = async (req, res) => {
@@ -617,11 +618,54 @@ exports.getBookingDetail = async (req, res) => {
       ]
     });
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
-    res.json({ success: true, data: booking });
+
+    // Access: the booking's customer, its assigned gardener, admins, supervisors,
+    // and panel roles with bookings view. Everyone else gets a 404 so booking
+    // ids can't be probed.
+    const access = await bookingAccess(req.user, booking);
+    if (!access) return res.status(404).json({ success: false, message: 'Booking not found' });
+
+    const data = booking.toJSON();
+    if (access !== 'staff') {
+      // Customers and gardeners see only the other party's public details:
+      // never the gardener's bank, ID-proof or salary fields.
+      if (data.gardener) {
+        const gp = data.gardener.gardenerProfile;
+        data.gardener.gardenerProfile = gp ? pickPublicGardenerProfile(gp) : gp;
+      }
+    }
+    // The visit OTP is the customer's to share on arrival — the gardener must
+    // never receive it from the API.
+    if (access === 'gardener') delete data.otp;
+    res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
+
+// Who may read a booking: 'customer' | 'gardener' | 'staff' | null.
+async function bookingAccess(user, booking) {
+  if (!user) return null;
+  if (booking.customer_id === user.id) return 'customer';
+  if (booking.gardener_id && booking.gardener_id === user.id) return 'gardener';
+  if (user.role === 'admin' || user.role === 'supervisor') return 'staff';
+  const rbac = require('../services/rbac.service');
+  if (rbac.PANEL_ROLES.includes(user.role)) {
+    const matrix = await rbac.getMatrix();
+    if (rbac.can(user, 'bookings', 'view', matrix)) return 'staff';
+  }
+  return null;
+}
+exports.bookingAccess = bookingAccess;
+
+const PUBLIC_GARDENER_PROFILE_FIELDS = ['id', 'user_id', 'rating', 'total_ratings', 'experience_years', 'bio',
+  'specializations', 'total_jobs', 'completed_jobs', 'is_available', 'profile_image', 'current_latitude',
+  'current_longitude', 'last_location_update'];
+function pickPublicGardenerProfile(gp) {
+  const out = {};
+  for (const k of PUBLIC_GARDENER_PROFILE_FIELDS) if (gp[k] !== undefined) out[k] = gp[k];
+  return out;
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Customer: request a TIME ADDON on an on-demand booking.
@@ -781,6 +825,28 @@ exports.updateBookingStatus = async (req, res) => {
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
     if (booking.gardener_id !== req.user.id) return res.status(403).json({ success: false, message: 'Not your booking' });
 
+    // Visit flow is fixed: assigned → en_route → arrived → (customer OTP via
+    // /bookings/verify-otp) → in_progress → completed. A visit can only be
+    // completed after the OTP started it; 'failed' only before it started.
+    const FROM = {
+      en_route: ['assigned'],
+      arrived: ['assigned', 'en_route'],
+      completed: ['in_progress'],
+      failed: ['assigned', 'en_route', 'arrived'],
+    };
+    if (!FROM[status]) {
+      return res.status(400).json({ success: false, message: `Invalid status. Use one of: ${Object.keys(FROM).join(', ')}` });
+    }
+    if (status === 'completed' && booking.status === 'completed') {
+      return res.status(409).json({ success: false, message: 'Booking is already completed' });
+    }
+    if (!FROM[status].includes(booking.status)) {
+      const msg = status === 'completed'
+        ? 'Verify the customer OTP to start the visit before completing it'
+        : `Can't mark this visit ${status.replace('_', ' ')} while it is ${String(booking.status).replace('_', ' ')}`;
+      return res.status(409).json({ success: false, message: msg });
+    }
+
     // Handle failed visit (customer unavailable)
     if (status === 'failed') {
       await booking.update({ status: 'failed', gardener_notes: gardener_notes || 'Customer unavailable' });
@@ -826,7 +892,7 @@ exports.updateBookingStatus = async (req, res) => {
         }
       }
       await logBookingEvent(booking.id, 'arrived', req.user.id, 'gardener', updates.checkin_distance_m != null ? { checkin_distance_m: updates.checkin_distance_m } : null, 'Gardener arrived at location');
-      await logBookingEvent(booking.id, 'otp_sent', null, 'system', { otp: booking.otp }, 'OTP sent to customer');
+      await logBookingEvent(booking.id, 'otp_sent', null, 'system', null, 'OTP sent to customer');
       const customer = await User.findByPk(booking.customer_id);
       await sendWhatsApp(customer.phone, templates.gardenerArrived(customer.name, booking.otp));
       if (customer.fcm_token) await notify.gardenerArrived(customer.fcm_token, booking.otp, booking.booking_number);
@@ -933,10 +999,11 @@ exports.updateBookingStatus = async (req, res) => {
       });
 
       // Update gardener stats
+      // Job counters only — gardener PAY is the Policy v1.1 earnings ledger
+      // (accrued below), not the customer's booking amount.
       await GardenerProfile.increment({
         total_jobs: 1,
         completed_jobs: 1,
-        total_earnings: finalAmount
       }, { where: { user_id: req.user.id } });
 
       if (booking.booking_type === 'subscription' && booking.subscription_id) {
@@ -1023,6 +1090,7 @@ exports.getGardenerJobs = async (req, res) => {
 
     const bookings = await Booking.findAll({
       where,
+      attributes: { exclude: ['otp'] }, // the visit OTP is the customer's to share
       include: [
         { model: User, as: 'customer', attributes: ['id', 'name', 'phone', 'profile_image', 'address'] },
         { model: ServiceZone, as: 'zone', attributes: ['name', 'city'] }
@@ -1073,14 +1141,8 @@ exports.getBookingLogs = async (req, res) => {
     const booking = await Booking.findByPk(id);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
 
-    // Access control: customers can only see their own booking logs
-    if (req.user.role === 'customer' && booking.customer_id !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Access denied' });
-    }
-    // Gardeners can only see logs for their own jobs
-    if (req.user.role === 'gardener' && booking.gardener_id !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Access denied' });
-    }
+    const access = await bookingAccess(req.user, booking);
+    if (!access) return res.status(403).json({ success: false, message: 'Access denied' });
 
     const logs = await BookingLog.findAll({
       where: { booking_id: id },
@@ -1088,7 +1150,21 @@ exports.getBookingLogs = async (req, res) => {
       order: [['created_at', 'ASC']]
     });
 
-    res.json({ success: true, data: logs });
+    // Older 'otp_sent' rows carried the OTP in their metadata — never hand it
+    // to anyone but the customer.
+    const data = logs.map((l) => {
+      const row = l.toJSON();
+      if (access !== 'customer' && row.meta) {
+        let meta = row.meta;
+        if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch (_) { meta = null; } }
+        if (meta && typeof meta === 'object' && 'otp' in meta) {
+          const { otp, ...rest } = meta;
+          row.meta = rest;
+        }
+      }
+      return row;
+    });
+    res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

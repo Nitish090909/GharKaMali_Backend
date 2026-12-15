@@ -151,6 +151,9 @@ sequelize.authenticate()
     return ensureSchema(sequelize)
       .catch(err => console.error('⚠️  ensureSchema failed (continuing anyway):', err.message));
   })
+  .then(() => require('./services/privateFiles.service').migrateLegacy()
+    // ID proofs / KYC documents → private storage (nginx serves /uploads publicly).
+    .catch(err => console.error('⚠️  private file migration failed (continuing anyway):', err.message)))
   .then(async () => {
     // One-time correction (requested 14 Dec 2026): the old held-count split
     // balancer, skewed by the 11:30 sweep, sent the whole day's leads to one

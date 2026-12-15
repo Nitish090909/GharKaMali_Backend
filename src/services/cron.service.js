@@ -34,74 +34,10 @@ cron.schedule('0 0 * * *', async () => {
   }
 });
 
-// ── 2. Auto reward/penalty calculations — weekly on Monday 9AM ──────────────
-cron.schedule('0 9 * * 1', async () => {
-  console.log('[CRON] Calculating weekly rewards & penalties...');
-  try {
-    const oneWeekAgo = moment().subtract(7, 'days').toDate();
-    const gardeners = await GardenerProfile.findAll({
-      include: [{ model: User, as: 'user', where: { is_active: true, is_approved: true } }]
-    });
-
-    for (const g of gardeners) {
-      const weekBookings = await Booking.findAll({
-        where: { gardener_id: g.user_id, created_at: { [Op.gte]: oneWeekAgo } }
-      });
-      if (weekBookings.length < 2) continue; // not enough data
-
-      const completed  = weekBookings.filter(b => b.status === 'completed');
-      const cancelled  = weekBookings.filter(b => b.status === 'cancelled');
-      const rated      = completed.filter(b => b.rating !== null);
-      const avgRating  = rated.length > 0 ? rated.reduce((s, b) => s + b.rating, 0) / rated.length : 0;
-      const completionRate = (completed.length / weekBookings.length) * 100;
-
-      // ── On-time arrival check ────────────────────────────────────────
-      const arrivedJobs = completed.filter(b => b.gardener_arrived_at && b.scheduled_time);
-      let lateArrivals = 0;
-      for (const b of arrivedJobs) {
-        const scheduledMoment = moment(`${b.scheduled_date} ${b.scheduled_time}`);
-        const arrivedMoment   = moment(b.gardener_arrived_at);
-        if (arrivedMoment.diff(scheduledMoment, 'minutes') > 30) lateArrivals++;
-      }
-      const lateRate = arrivedJobs.length > 0 ? (lateArrivals / arrivedJobs.length) * 100 : 0;
-
-      // ── Reward: high completion + high rating + punctual ─────────────
-      if (completionRate >= 90 && avgRating >= 4.5 && completed.length >= 5 && lateRate < 20) {
-        const bonusAmt = lateRate < 10 ? 250 : 200; // extra bonus for very punctual
-        await RewardPenalty.create({
-          gardener_id: g.user_id, type: 'reward', amount: bonusAmt,
-          reason: 'Weekly performance bonus',
-          description: `Completion: ${completionRate.toFixed(0)}%, Rating: ${avgRating.toFixed(1)}, Late arrivals: ${lateArrivals}/${arrivedJobs.length}`,
-          status: 'applied', applied_at: new Date()
-        });
-        await GardenerProfile.increment({ total_earnings: bonusAmt }, { where: { user_id: g.user_id } });
-      }
-
-      // ── Penalty: low completion rate ─────────────────────────────────
-      if (completionRate < 70 && weekBookings.length >= 3) {
-        await RewardPenalty.create({
-          gardener_id: g.user_id, type: 'penalty', amount: 100,
-          reason: 'Low completion rate',
-          description: `Completion rate: ${completionRate.toFixed(0)}% (${completed.length}/${weekBookings.length} jobs)`,
-          status: 'applied', applied_at: new Date()
-        });
-      }
-
-      // ── Penalty: high late-arrival rate ─────────────────────────────
-      if (lateRate > 40 && arrivedJobs.length >= 3) {
-        await RewardPenalty.create({
-          gardener_id: g.user_id, type: 'penalty', amount: 75,
-          reason: 'Punctuality penalty',
-          description: `${lateArrivals} out of ${arrivedJobs.length} arrivals were 30+ minutes late`,
-          status: 'applied', applied_at: new Date()
-        });
-      }
-    }
-    console.log('[CRON] Weekly rewards/penalties calculated');
-  } catch (err) {
-    console.error('[CRON] Reward calc error:', err.message);
-  }
-});
+// ── 2. (removed 16 Dec 2026) The old weekly reward/penalty job (₹100/₹75
+// penalties, ₹200/₹250 bonuses on total_earnings) contradicted Gardener Policy
+// v1.1: the only deduction is the rating rule (8.1), cancellations carry no
+// money penalty, and pay is accrued in the earnings ledger.
 
 // ── 3. Send tomorrow's booking reminders — daily at 8PM ─────────────────────
 cron.schedule('0 20 * * *', async () => {
@@ -183,48 +119,10 @@ cron.schedule('0 2 * * *', async () => {
   }
 });
 
-// ── 5. Auto-reassign orphaned bookings — every 30 minutes ────────────────────
-cron.schedule('*/30 * * * *', async () => {
-  try {
-    const twoHoursAgo = moment().subtract(2, 'hours').toDate();
-    // Bookings assigned but gardener hasn't moved to en_route in 2+ hours
-    const orphaned = await Booking.findAll({
-      where: {
-        status: 'assigned',
-        updated_at: { [Op.lt]: twoHoursAgo },
-        scheduled_date: { [Op.gte]: moment().format('YYYY-MM-DD') }
-      }
-    });
-
-    for (const booking of orphaned) {
-      // Find another available gardener
-      const newGardener = await GardenerProfile.findOne({
-        where: {
-          is_available: true,
-          user_id: { [Op.ne]: booking.gardener_id }
-        },
-        include: [{ model: User, as: 'user', where: { is_active: true, is_approved: true } }]
-      });
-
-      if (newGardener) {
-        const oldGardenerId = booking.gardener_id;
-        await booking.update({ gardener_id: newGardener.user_id });
-        console.log(`[CRON] Reassigned booking ${booking.booking_number} from gardener ${oldGardenerId} to ${newGardener.user_id}`);
-
-        const customer = await User.findByPk(booking.customer_id);
-        if (customer) {
-          await sendWhatsApp(
-            customer.phone,
-            `🌿 *GharKaMali*\nYour gardener has been reassigned for booking ${booking.booking_number}. New gardener will arrive as scheduled. 🌱`
-          );
-        }
-      }
-    }
-    if (orphaned.length > 0) console.log(`[CRON] Processed ${orphaned.length} orphaned bookings`);
-  } catch (err) {
-    console.error('[CRON] Reassign error:', err.message);
-  }
-});
+// ── 5. (removed 16 Dec 2026) The old 30-minute "auto-reassign orphaned
+// bookings" job handed any accepted job untouched for 2h to the first available
+// gardener — no zone/eligibility check, original gardener not told. Accepted
+// jobs are now owned by wave dispatch (dispatch.service) and ops.
 
 // ── 6. Mark failed visits (customer unavailable) — check every hour ──────────
 cron.schedule('0 * * * *', async () => {

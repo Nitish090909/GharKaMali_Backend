@@ -59,7 +59,10 @@ async function buildFullReport(bookingId) {
   ]);
   const duration = booking.started_at && booking.completed_at
     ? Math.round((new Date(booking.completed_at) - new Date(booking.started_at)) / 60000) : null;
+  const gNotes = parseGardenerNotes(booking.gardener_notes);
   return {
+    gardener_note_text: gNotes.notes,
+    completed_tasks: gNotes.tasks,
     booking: {
       id: booking.id, booking_number: booking.booking_number, status: booking.status,
       scheduled_date: booking.scheduled_date, scheduled_time: booking.scheduled_time,
@@ -67,6 +70,7 @@ async function buildFullReport(bookingId) {
       started_at: booking.started_at, completed_at: booking.completed_at,
       customer: booking.customer, gardener: booking.gardener,
       gardener_notes: booking.gardener_notes, customer_notes: booking.customer_notes,
+      gardener_note_text: gNotes.notes, completed_tasks: gNotes.tasks,
       rating: booking.rating, review: booking.review, rating_tags: booking.rating_tags
     },
     duration_minutes: duration,
@@ -84,6 +88,25 @@ async function buildFullReport(bookingId) {
   };
 }
 exports.buildFullReport = buildFullReport;
+
+// Completion stores gardener_notes as JSON {tasks, notes}; failed visits and
+// older rows hold plain text. Returns { notes: string|null, tasks: string[] }.
+function parseGardenerNotes(raw) {
+  if (raw == null || raw === '') return { notes: null, tasks: [] };
+  const str = String(raw).trim();
+  if (str.startsWith('{')) {
+    try {
+      const o = JSON.parse(str);
+      if (o && typeof o === 'object' && !Array.isArray(o)) {
+        const tasks = Array.isArray(o.tasks) ? o.tasks.map((t) => (typeof t === 'string' ? t : (t && (t.title || t.name || t.label)) || '')).filter(Boolean) : [];
+        const notes = typeof o.notes === 'string' && o.notes.trim() ? o.notes.trim() : null;
+        return { notes, tasks };
+      }
+    } catch (_) { /* plain text that starts with '{' */ }
+  }
+  return { notes: str, tasks: [] };
+}
+exports.parseGardenerNotes = parseGardenerNotes;
 
 // ── GARDENER: submit/update the visit checklist ───────────────────────────────
 // PUT /gardener/visits/:bookingId/checklist { items, next_action?, next_action_date? }

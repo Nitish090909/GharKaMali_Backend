@@ -42,7 +42,8 @@ const GardenerProfile = sequelize.define('GardenerProfile', {
   experience_years: { type: DataTypes.INTEGER, defaultValue: 0 },
   bio: { type: DataTypes.TEXT },
   id_proof_type: { type: DataTypes.STRING(50) },
-  id_proof_image: { type: DataTypes.STRING(500) },
+  // Private file: serialised as a short-lived signed link (privateFiles.service).
+  id_proof_image: { type: DataTypes.STRING(500), get() { return require('../services/privateFiles.service').signedUrl(this.getDataValue('id_proof_image')); } },
   id_proof_number: { type: DataTypes.STRING(50) },
   bank_account: { type: DataTypes.STRING(30) },
   bank_ifsc: { type: DataTypes.STRING(15) },
@@ -1185,7 +1186,8 @@ const GardenerDocument = sequelize.define('GardenerDocument', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   user_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
   doc_type: { type: DataTypes.ENUM('aadhaar', 'pan', 'passbook', 'cancelled_cheque'), allowNull: false },
-  image_url: { type: DataTypes.STRING(500), allowNull: false },
+  // Private file: serialised as a short-lived signed link (privateFiles.service).
+  image_url: { type: DataTypes.STRING(500), allowNull: false, get() { return require('../services/privateFiles.service').signedUrl(this.getDataValue('image_url')); } },
   original_name: { type: DataTypes.STRING(255) },
   status: { type: DataTypes.ENUM('pending', 'verified', 'rejected'), defaultValue: 'pending' },
   admin_notes: { type: DataTypes.TEXT }

@@ -72,6 +72,18 @@ exports.verifyOtp = async (req, res) => {
 
     let user = await User.findOne({ where: { phone } });
 
+    // This is the CUSTOMER login. Staff use /auth/admin-login (password +
+    // lockout) and gardeners /auth/gardener-login — an OTP must never mint a
+    // panel or gardener token.
+    if (user && user.role && user.role !== 'customer') {
+      return res.status(403).json({
+        success: false,
+        message: user.role === 'gardener'
+          ? 'This number is registered as a gardener. Please use the GharKaMali Gardener app.'
+          : 'This number belongs to a staff account. Please sign in on the admin panel with your password.',
+      });
+    }
+
     // In static/dev mode, the configured static OTP is accepted for any phone.
     const staticMode = process.env.USE_STATIC_OTP === 'true';
     const staticOtp = process.env.STATIC_OTP || '123456';
@@ -254,7 +266,7 @@ exports.gardenerRegister = async (req, res) => {
     if (req.files) {
       const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
       if (req.files.profile_image) await user.update({ profile_image: `${baseUrl}/uploads/profiles/${req.files.profile_image[0].filename}` });
-      if (req.files.id_proof) await profile.update({ id_proof_image: `${baseUrl}/uploads/id-proofs/${req.files.id_proof[0].filename}` });
+      if (req.files.id_proof) await profile.update({ id_proof_image: require('../services/privateFiles.service').refFor('id-proofs', req.files.id_proof[0].filename) });
     }
 
     res.status(201).json({ success: true, message: 'Registration submitted. Awaiting admin approval.', data: { user_id: user.id, suggested_zones: service_zone_ids } });
@@ -334,6 +346,11 @@ exports.gardenerLogin = async (req, res) => {
     // claimed the number as a customer, convert that row instead (phone is unique).
     if (!user && isTestLogin(phone, otp)) {
       const existingAny = await User.findOne({ where: { phone } });
+      // Only a plain customer row may be converted — never a staff account
+      // that happens to share a test number (e.g. the seeded admin).
+      if (existingAny && existingAny.role !== 'customer') {
+        return res.status(403).json({ success: false, message: 'This number belongs to another account type' });
+      }
       if (existingAny) {
         await existingAny.update({ role: 'gardener', is_active: true, is_approved: true });
         user = existingAny;

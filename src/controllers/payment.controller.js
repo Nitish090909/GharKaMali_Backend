@@ -135,7 +135,14 @@ async function entityAmount(type, id) {
 // Mark a single entity paid/active.
 async function fulfillEntity(type, id) {
   if (type === 'booking') {
-    await Booking.update({ payment_status: 'paid' }, { where: { id } });
+    // Conditional flip so the verify call and the webhook (which can both
+    // land) announce the booking exactly once.
+    const [flipped] = await Booking.update({ payment_status: 'paid' }, { where: { id, payment_status: { [require('sequelize').Op.ne]: 'paid' } } });
+    if (flipped > 0) {
+      // Booking confirmed / gardener alerts are held until the money is real.
+      require('./booking.controller').announceBooking(id)
+        .catch((e) => console.error('[booking] announce at fulfilment failed:', e.message));
+    }
     // Paid on-demand bookings without a gardener enter wave dispatch now (the
     // engine itself no-ops for assigned/subscription/closed bookings).
     try { await require('../services/dispatch.service').startDispatch(id); }
@@ -162,6 +169,8 @@ async function fulfillEntity(type, id) {
   // Tiered wallet cashback on the entity's full value (idempotent, best-effort).
   awardEntityCashback(type, id);
 }
+
+exports.fulfillEntity = fulfillEntity;
 
 // Wallet cashback for a now-paid entity — tier picked from the entity's own
 // total, so the offer is per order/booking/subscription. Never throws.

@@ -31,10 +31,23 @@ const uploadProfile = multer({ storage: createStorage('profiles'), fileFilter: i
 const uploadWorkProof = multer({ storage: createStorage('work-proof'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
 const uploadPlant = multer({ storage: createStorage('plants'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
 const uploadBlog = multer({ storage: createStorage('blogs'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
-const uploadIdProof = multer({ storage: createStorage('id-proofs'), fileFilter: imageFilter, limits: { fileSize: 5 * 1024 * 1024 } });
+// ID proofs and KYC documents go to PRIVATE storage (not served by nginx) —
+// see services/privateFiles.service. Gardener registration posts the public
+// profile photo in the same request, so route by field name.
+const privateStorage = (category) => multer.diskStorage({
+  destination: (req, file, cb) => cb(null, require('../services/privateFiles.service').categoryDir(category)),
+  filename: (req, file, cb) => cb(null, `${Date.now()}-${Math.random().toString(36).substr(2, 9)}${path.extname(file.originalname)}`),
+});
+const registrationStorage = {
+  _pub: createStorage('profiles'),
+  _priv: privateStorage('id-proofs'),
+  _handleFile(req, file, cb) { (file.fieldname === 'id_proof' ? this._priv : this._pub)._handleFile(req, file, cb); },
+  _removeFile(req, file, cb) { (file.fieldname === 'id_proof' ? this._priv : this._pub)._removeFile(req, file, cb); },
+};
+const uploadIdProof = multer({ storage: registrationStorage, fileFilter: imageFilter, limits: { fileSize: 5 * 1024 * 1024 } });
 const uploadShop = multer({ storage: createStorage('shop'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
 const uploadBanner = multer({ storage: createStorage('banners'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
-const uploadDocument = multer({ storage: createStorage('documents'), fileFilter: imageFilter, limits: { fileSize: 5 * 1024 * 1024 } });
+const uploadDocument = multer({ storage: privateStorage('documents'), fileFilter: imageFilter, limits: { fileSize: 5 * 1024 * 1024 } });
 const uploadVisit = multer({ storage: createStorage('visits'), fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
 
 const complaintFilter = (req, file, cb) => {

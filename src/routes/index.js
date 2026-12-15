@@ -18,6 +18,9 @@ const payoutCtrl = require('../controllers/gardenerPayout.controller');
 const visitReportCtrl = require('../controllers/visitReport.controller');
 const assetCtrl = require('../controllers/asset.controller');
 const fieldCtrl = require('../controllers/field.controller');
+
+// Private uploads (ID proofs, KYC documents) — short-lived signed links only.
+router.get('/files/:cat/:name', require('../services/privateFiles.service').serve);
 const { dateRangeWhere } = require('../utils/dateRange');
 
 // ── RBAC: central permission guard + audit for the WHOLE admin panel ─────────
@@ -48,6 +51,15 @@ router.get('/admin/rbac/me', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
+// Accounts, roles and the permission matrix are Super Admin only (Admin Roles
+// doc: "User roles & permissions: Super Admin only"). authorize('admin') alone
+// would also admit an RBAC-approved panel role holding users:manage, which
+// could then create admins or reset the Super Admin — so mutations check the
+// real role.
+const superAdminOnly = (req, res, next) => (req.user && req.user.role === 'admin')
+  ? next()
+  : res.status(403).json({ success: false, message: 'Only the Super Admin can change accounts, roles and permissions' });
+
 // Role matrix editor (Super Admin only).
 router.get('/admin/rbac/config', authorize('admin'), async (req, res) => {
   try {
@@ -66,7 +78,7 @@ router.get('/admin/rbac/config', authorize('admin'), async (req, res) => {
     });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.put('/admin/rbac/config', authorize('admin'), async (req, res) => {
+router.put('/admin/rbac/config', authorize('admin'), superAdminOnly, async (req, res) => {
   try {
     const saved = await rbac.saveMatrix(req.body && req.body.matrix);
     res.json({ success: true, data: saved });
@@ -86,7 +98,7 @@ router.get('/admin/panel-users', authorize('admin'), async (req, res) => {
     res.json({ success: true, data: users });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.post('/admin/panel-users', authorize('admin'), async (req, res) => {
+router.post('/admin/panel-users', authorize('admin'), superAdminOnly, async (req, res) => {
   try {
     const { User } = require('../models');
     const bcrypt = require('bcryptjs');
@@ -109,7 +121,7 @@ router.post('/admin/panel-users', authorize('admin'), async (req, res) => {
     res.status(201).json({ success: true, data });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
-router.patch('/admin/panel-users/:id', authorize('admin'), async (req, res) => {
+router.patch('/admin/panel-users/:id', authorize('admin'), superAdminOnly, async (req, res) => {
   try {
     const { User } = require('../models');
     const { Op } = require('sequelize');
@@ -1217,62 +1229,73 @@ router.get('/admin/payments', authenticate, authorize('admin'), paymentCtrl.getA
 
 // ── GARDENER EARNINGS BREAKDOWN ───────────────────────────────────────────────
 router.get('/bookings/gardener/earnings', authenticate, authorize('gardener'), async (req, res) => {
+  // Gardener pay comes from the Policy v1.1 earnings ledger (job share,
+  // compost, day pay, overtime, salary, referral, deductions…) — NOT the
+  // customer's booking amount, which this endpoint used to sum. Response shape
+  // is unchanged so installed app versions show the right figures.
   try {
     const { period = 'monthly' } = req.query;
-    const db = require('../config/database');
     const { Op } = require('sequelize');
     const moment = require('moment');
+    const { GardenerEarning, Booking } = require('../models');
+    // MySQL is configured with timezone +05:30 and dateStrings, so raw rows
+    // come back as zone-less IST strings ('2026-12-16 09:30:00').
+    const ist = (d) => {
+      if (typeof d === 'string' && !/[zZ]|[+-]\d\d:?\d\d$/.test(d.trim())) {
+        return moment.parseZone(d.trim().replace(' ', 'T') + '+05:30').utcOffset(330);
+      }
+      return moment(d).utcOffset(330);
+    };
+    const now = ist(new Date());
 
-    let since, groupBy, labelFormat;
-    switch (period) {
-      case 'daily':
-        since = moment().subtract(7, 'days').toDate();
-        groupBy = 'DATE(completed_at)';
-        labelFormat = '%Y-%m-%d';
-        break;
-      case 'weekly':
-        since = moment().subtract(8, 'weeks').toDate();
-        groupBy = 'YEARWEEK(completed_at)';
-        labelFormat = '%x-W%v';
-        break;
-      default: // monthly
-        since = moment().subtract(6, 'months').toDate();
-        groupBy = 'DATE_FORMAT(completed_at, \'%Y-%m\')';
-        labelFormat = '%Y-%m';
-        break;
+    let since, labelOf, labels = [];
+    if (period === 'daily') {
+      since = now.clone().subtract(6, 'days').startOf('day');
+      labelOf = (d) => ist(d).format('YYYY-MM-DD');
+      for (let i = 6; i >= 0; i--) labels.push(now.clone().subtract(i, 'days').format('YYYY-MM-DD'));
+    } else if (period === 'weekly') {
+      since = now.clone().subtract(7, 'weeks').startOf('isoWeek');
+      labelOf = (d) => ist(d).format('GGGG-[W]WW');
+      for (let i = 7; i >= 0; i--) labels.push(now.clone().subtract(i, 'weeks').format('GGGG-[W]WW'));
+    } else {
+      since = now.clone().subtract(5, 'months').startOf('month');
+      labelOf = (d) => ist(d).format('YYYY-MM');
+      for (let i = 5; i >= 0; i--) labels.push(now.clone().subtract(i, 'months').format('YYYY-MM'));
     }
 
-    const rows = await db.query(`
-      SELECT 
-        DATE_FORMAT(completed_at, :fmt) as period_label,
-        COUNT(*) as jobs,
-        SUM(total_amount) as earnings,
-        AVG(rating) as avg_rating,
-        SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) as completed,
-        SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) as cancelled
-      FROM bookings
-      WHERE gardener_id = :uid
-        AND completed_at >= :since
-        AND status IN ('completed','cancelled')
-      GROUP BY ${groupBy}
-      ORDER BY period_label ASC
-    `, {
-      replacements: { fmt: labelFormat, uid: req.user.id, since },
-      type: db.QueryTypes.SELECT
-    });
+    const [entries, jobs, allEarn, allJobs] = await Promise.all([
+      GardenerEarning.findAll({ where: { gardener_id: req.user.id, created_at: { [Op.gte]: since.toDate() } }, attributes: ['amount_paise', 'created_at', 'period'], raw: true }),
+      Booking.findAll({ where: { gardener_id: req.user.id, status: { [Op.in]: ['completed', 'cancelled'] }, completed_at: { [Op.gte]: since.toDate() } }, attributes: ['status', 'completed_at', 'rating'], raw: true }),
+      GardenerEarning.sum('amount_paise', { where: { gardener_id: req.user.id } }),
+      Booking.findAll({ where: { gardener_id: req.user.id, status: { [Op.in]: ['completed', 'cancelled'] } }, attributes: ['status', 'rating'], raw: true }),
+    ]);
 
-    const totals = await db.query(`
-      SELECT
-        COUNT(*) as total_jobs,
-        SUM(CASE WHEN status='completed' THEN total_amount ELSE 0 END) as total_earnings,
-        SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) as completed_jobs,
-        AVG(CASE WHEN rating IS NOT NULL THEN rating END) as avg_rating
-      FROM bookings
-      WHERE gardener_id = :uid AND status IN ('completed','cancelled')
-    `, { replacements: { uid: req.user.id }, type: db.QueryTypes.SELECT });
-
-    const breakdown = rows.map(r => ({ ...r, label: r.period_label, jobs: r.jobs || 0, earnings: parseFloat(r.earnings) || 0 }));
-    res.json({ success: true, data: { period, breakdown, totals: totals[0] } });
+    const rows = new Map(labels.map((l) => [l, { label: l, period_label: l, jobs: 0, completed: 0, cancelled: 0, earnings_paise: 0, ratings: [] }]));
+    for (const e of entries) {
+      // Monthly view follows the ledger's accrual month (salary/statement
+      // entries are dated when posted but belong to their period).
+      const key = period === 'monthly' ? e.period : labelOf(e.created_at);
+      const r = rows.get(key); if (r) r.earnings_paise += Number(e.amount_paise) || 0;
+    }
+    for (const b of jobs) {
+      const r = rows.get(labelOf(b.completed_at)); if (!r) continue;
+      r.jobs += 1;
+      if (b.status === 'completed') r.completed += 1; else r.cancelled += 1;
+      if (b.rating != null) r.ratings.push(Number(b.rating));
+    }
+    const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+    const breakdown = [...rows.values()].map(({ ratings, earnings_paise, ...r }) => ({
+      ...r, earnings: earnings_paise / 100, avg_rating: avg(ratings),
+    }));
+    const rated = allJobs.filter((b) => b.rating != null).map((b) => Number(b.rating));
+    const totals = {
+      total_jobs: allJobs.length,
+      completed_jobs: allJobs.filter((b) => b.status === 'completed').length,
+      total_earnings: (Number(allEarn) || 0) / 100,
+      period_earnings: breakdown.reduce((s, r) => s + r.earnings, 0),
+      avg_rating: avg(rated),
+    };
+    res.json({ success: true, data: { period, breakdown, totals, source: 'ledger' } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -2168,8 +2191,8 @@ router.post('/gardener/documents', authenticate, authorize('gardener'), uploadDo
     const allowed = ['aadhaar', 'pan', 'passbook', 'cancelled_cheque'];
     if (!allowed.includes(doc_type)) return res.status(400).json({ success: false, message: 'doc_type must be aadhaar, pan, or passbook' });
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-    const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
-    const image_url = `${baseUrl}/uploads/documents/${req.file.filename}`;
+    // Private storage: served only through short-lived signed links.
+    const image_url = require('../services/privateFiles.service').refFor('documents', req.file.filename);
     // Replace existing doc of same type (one per type per gardener)
     await GardenerDocument.destroy({ where: { user_id: req.user.id, doc_type } });
     const doc = await GardenerDocument.create({
@@ -2605,35 +2628,12 @@ router.post('/bookings/:id/tip', authenticate, authorize('customer'), (req, res)
 });
 
 // ── GARDENER WITHDRAWAL ───────────────────────────────────────────────────────
-router.post('/gardener/withdraw', authenticate, authorize('gardener'), async (req, res) => {
-  try {
-    const { WithdrawalRequest, GardenerProfile } = require('../models');
-    const { amount } = req.body;
-    if (!amount || amount < 100) return res.status(400).json({ success: false, message: 'Minimum withdrawal is ₹100' });
-
-    const profile = await GardenerProfile.findOne({ where: { user_id: req.user.id } });
-    if (!profile) return res.status(404).json({ success: false, message: 'Profile not found' });
-
-    if (parseFloat(profile.total_earnings) - parseFloat(profile.pending_earnings || 0) < amount) {
-      return res.status(400).json({ success: false, message: 'Insufficient available earnings' });
-    }
-
-    const request = await WithdrawalRequest.create({
-      gardener_id: req.user.id,
-      geofence_id: req.body.geofence_id || null,
-      amount,
-      bank_account: profile.bank_account,
-      bank_ifsc: profile.bank_ifsc,
-      bank_name: profile.bank_name
-    });
-
-    // Mark earnings as pending
-    await GardenerProfile.increment({ pending_earnings: amount }, { where: { user_id: req.user.id } });
-
-    res.status(201).json({ success: true, message: 'Withdrawal request submitted', data: request });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+router.post('/gardener/withdraw', authenticate, authorize('gardener'), (req, res) => {
+  // Retired 16 Dec 2026: gardeners are paid monthly from the earnings ledger
+  // (statement on the 4th, paid by the 7th). On-demand withdrawals against
+  // the old customer-price total are no longer possible.
+  res.status(410).json({ success: false, message: 'Withdrawals are discontinued — your pay is settled monthly. See Earnings → Statements.' });
 });
-
 router.get('/gardener/withdrawals', authenticate, authorize('gardener'), async (req, res) => {
   try {
     const { WithdrawalRequest } = require('../models');

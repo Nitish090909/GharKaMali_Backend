@@ -284,12 +284,17 @@ async function buildSubscriptionInvoice(id) {
   const state = c?.state || '';
   const intra = isIntraState(s.service_address, state);
   const total = Number(billed.amount_paid) || 0;
-  // amount_paid is stored POST-discount; back GST out of the undiscounted
-  // amount so taxable/GST reflect the plan price, then deduct the coupon.
-  const discount = round2(Number(billed.discount_amount) || 0);
-  const gross = round2(total + discount);
   const plan = s.plan;
   const pd = planDetails(plan, billed.plan_snapshot, billed.plant_count);
+  const couponAmt = round2(Number(billed.discount_amount) || 0);
+  // Custom monthly plans (plan_snapshot) take the coupon off BEFORE GST
+  // (monthlyPlans.service quote: taxable = base + weekend − discount), so the
+  // amount paid already is taxable + 18% — bill it as is, no post-tax
+  // discount line. Legacy fixed plans took it off after GST: back GST out of
+  // the undiscounted amount, then deduct the coupon.
+  const preTaxCoupon = !!billed.plan_snapshot;
+  const discount = preTaxCoupon ? 0 : couponAmt;
+  const gross = round2(total + discount);
 
   const inputs = [{
     description: `Gardening & Plant Maintenance Service (${pd.label})`,
@@ -325,6 +330,7 @@ async function buildSubscriptionInvoice(id) {
       'Visit Count': pd.visits,
       'Membership Plan': pd.name,
       ...(billed.coupon_code ? { 'Coupon': billed.coupon_code } : {}),
+      ...(preTaxCoupon && couponAmt > 0 ? { 'Coupon Discount (before GST)': `${RS} ${couponAmt.toFixed(2)}` } : {}),
     },
     rows, totals: (() => {
       const totals = totalsFrom(rows);
