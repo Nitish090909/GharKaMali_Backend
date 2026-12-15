@@ -9,6 +9,24 @@ const bookingCtrl = require('./booking.controller');
 const genVisitOTP = () => Math.floor(1000 + Math.random() * 9000).toString();
 const genBookingNumber = () => `GKM${Date.now().toString().slice(-8)}`;
 
+// Every custom monthly plan links to the shared "Monthly Plant Care" card row
+// (₹ "onwards", 0 visits). Overlay the subscriber's own chosen plan so any
+// client reading plan.price / plan.visits_per_month shows the real values.
+const withOwnPlanDetails = (plain) => {
+  const snap = plain && plain.plan_snapshot;
+  if (!snap || !plain.plan) return plain;
+  const plants = Number(snap.plants) || plain.plant_count || null;
+  plain.plan = {
+    ...plain.plan,
+    name: plants ? `Monthly Plant Care · ${plants} plants` : plain.plan.name,
+    price: snap.base_price != null ? Number(snap.base_price) : plain.plan.price,
+    price_subtitle: 'per month',
+    visits_per_month: Number(snap.visits) || plain.plan.visits_per_month,
+    max_plants: plants || plain.plan.max_plants,
+  };
+  return plain;
+};
+
 // Get all plans
 exports.getPlans = async (req, res) => {
   try {
@@ -178,7 +196,7 @@ exports.getMySubscriptions = async (req, res) => {
     });
 
     const data = subscriptions.map(sub => {
-      const plain = sub.toJSON();
+      const plain = withOwnPlanDetails(sub.toJSON());
       // Count only the current period's visits — renewed monthly plans keep
       // every earlier month's bookings on the same subscription.
       const inPeriod = (b) => (!plain.start_date || b.scheduled_date >= plain.start_date)
@@ -345,7 +363,7 @@ exports.getAllSubscriptions = async (req, res) => {
     res.json({
       success: true,
       data: {
-        items: rows,
+        items: rows.map(r => withOwnPlanDetails(r.toJSON())),
         total: count,
         page: parseInt(page),
         pages: Math.ceil(count / parseInt(limit))
