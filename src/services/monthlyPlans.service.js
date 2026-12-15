@@ -372,10 +372,11 @@ async function scheduleSubscriptionVisits(subscriptionId) {
   const genNumber = () => `GKM${Date.now().toString().slice(-8)}${Math.floor(Math.random() * 90 + 10)}`.slice(0, 20);
 
   let created = 0;
+  const unassigned = [];
   for (const d of dates) {
     const dt = toUTC(d);
     if (!dt) continue;
-    await Booking.create({
+    const visit = await Booking.create({
       booking_number: genNumber(),
       customer_id: sub.customer_id,
       gardener_id: sub.preferred_gardener_id || null,
@@ -396,7 +397,14 @@ async function scheduleSubscriptionVisits(subscriptionId) {
       extra_amount: isWeekend(dt) ? surchargePerWeekendVisit : 0,
       total_amount: basePerVisit + (isWeekend(dt) ? surchargePerWeekendVisit : 0),
     });
+    if (!visit.gardener_id) unassigned.push(visit.id);
     created++;
+  }
+  // Visits with no preferred gardener go to wave dispatch: those already within
+  // policy.dispatch.lead_days now, the rest when the dispatch tick reaches them.
+  const dispatch = require('./dispatch.service');
+  for (const id of unassigned) {
+    await dispatch.startDispatch(id).catch((e) => console.error('[dispatch] subscription visit start failed:', e.message));
   }
   return { created };
 }

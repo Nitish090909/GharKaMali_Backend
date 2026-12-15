@@ -27,12 +27,24 @@ exports.checkPaymentStatus = async (req, res) => {
   }
 };
 
-// Reschedule booking (if payment adjustment needed)
+// Reschedule a booking (customer). Dispatch spec §14: the job re-enters
+// dispatch; the gardener keeps it only if the new time still fits their
+// schedule (and may then release it with no warning). With no gardener kept,
+// the new slot must have a free eligible gardener (One-Time §4) or it is
+// refused with alternatives.
 exports.rescheduleBooking = async (req, res) => {
   try {
-    const { booking_id, new_date, new_time } = req.body;
+    const { booking_id, new_time } = req.body;
+    // The validator may have turned the ISO date into a Date — normalise.
+    const new_date = req.body.new_date instanceof Date ? req.body.new_date.toISOString().slice(0, 10) : String(req.body.new_date || '').slice(0, 10);
     const booking = await Booking.findOne({ where: { id: booking_id, customer_id: req.user.id } });
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
+    if (!['pending', 'assigned'].includes(booking.status)) {
+      return res.status(400).json({ success: false, message: 'This visit can no longer be rescheduled. Please contact support.' });
+    }
+    if (new_date < require('../utils/time').todayIST()) {
+      return res.status(400).json({ success: false, message: 'Please choose a date from today onwards' });
+    }
 
     // Admin-blocked day: rescheduling onto it is closed too.
     const blockedDates = require('../services/blockedDates.service');
@@ -41,12 +53,46 @@ exports.rescheduleBooking = async (req, res) => {
       return res.status(400).json({ success: false, message: blockedDates.blockedMessage(blockedDay) });
     }
 
-    await booking.update({ scheduled_date: new_date, scheduled_time: new_time });
-    res.json({ success: true, message: 'Booking rescheduled successfully' });
+    const elig = require('../services/dispatchEligibility');
+    const cfg = await require('../services/gardenerPolicy.service').getPolicy();
+    const time = new_time ? `${String(new_time).slice(0, 5)}:00` : (booking.scheduled_time || '09:00:00');
+    const probe = { ...booking.get({ plain: true }), scheduled_date: new_date, scheduled_time: time };
+    const keeps = booking.gardener_id && !(await elig.checkGardener(booking.gardener_id, probe, cfg, 'accept'));
+    if (!keeps) {
+      const slot = await elig.slotOpen(probe, cfg);
+      if (!slot.open) {
+        return res.status(409).json({
+          success: false, code: 'SLOT_UNAVAILABLE',
+          message: 'No gardener is free at this time. Please choose another slot.',
+          data: { alternatives: await elig.slotAlternatives(probe, cfg) },
+        });
+      }
+    }
+
+    const previous = { date: booking.scheduled_date, time: booking.scheduled_time };
+    await booking.update({ scheduled_date: new_date, scheduled_time: time, dispatch_alerts: null });
+    await require('../models').BookingLog.create({
+      booking_id: booking.id, event_type: 'rescheduled', actor_id: req.user.id, actor_role: 'customer',
+      meta: { previous, new: { date: new_date, time } }, description: `Rescheduled by customer to ${new_date} ${time.slice(0, 5)}`,
+    }).catch(() => {});
+    const outcome = await require('../services/dispatch.service').onRescheduled(booking, { previous });
+    res.json({ success: true, message: 'Booking rescheduled successfully', data: { scheduled_date: new_date, scheduled_time: time, ...outcome } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
+
+// Slot recheck right before payment (One-Time §4/§7): an unpaid one-time
+// booking with no gardener must still have a free eligible gardener.
+async function slotStillOpen(bookingId) {
+  const b = await Booking.findByPk(bookingId);
+  if (!b || b.booking_type !== 'ondemand' || b.gardener_id || b.payment_status === 'paid' || b.status !== 'pending') return { open: true };
+  const elig = require('../services/dispatchEligibility');
+  const cfg = await require('../services/gardenerPolicy.service').getPolicy();
+  const slot = await elig.slotOpen(b, cfg);
+  if (slot.open) return { open: true };
+  return { open: false, booking: b, alternatives: await elig.slotAlternatives(b, cfg) };
+}
 
 // Check serviceability
 exports.checkServiceability = async (req, res) => {
@@ -390,6 +436,18 @@ exports.createRazorpayOrder = async (req, res) => {
       amount = parseFloat(req.body.amount) || 0; // wallet_topup
     }
     if (!amount || amount <= 0) return res.status(400).json({ success: false, message: 'Invalid payment amount' });
+
+    // Revalidate the slot of every booking being paid for.
+    for (const bid of bookingIds.filter(Boolean)) {
+      const chk = await slotStillOpen(bid);
+      if (!chk.open) {
+        return res.status(409).json({
+          success: false, code: 'SLOT_UNAVAILABLE',
+          message: `The slot for booking ${chk.booking.booking_number} is no longer available. Please reschedule it to another slot before paying.`,
+          data: { booking_id: chk.booking.id, alternatives: chk.alternatives },
+        });
+      }
+    }
 
     const user = await User.findByPk(req.user.id);
 

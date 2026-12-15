@@ -85,6 +85,7 @@ const CHECKS = {
   },
   async escalation(scope, id) { return gardenerOf('Escalation', scope, id); },
   async assetRequest(scope, id) { return gardenerOf('AssetRequest', scope, id); },
+  async dispatchOffer(scope, id) { return gardenerOf('DispatchOffer', scope, id); },
   async leave(scope, id) { return gardenerOf('LeaveRequest', scope, id); },
   async serviceLead(scope, id) { return gardenerOf('ServiceLead', scope, id); },
   async customerRequest(scope, id) {

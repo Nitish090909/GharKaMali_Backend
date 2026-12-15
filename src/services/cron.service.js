@@ -124,41 +124,11 @@ cron.schedule('0 2 * * *', async () => {
 // gardener — no zone/eligibility check, original gardener not told. Accepted
 // jobs are now owned by wave dispatch (dispatch.service) and ops.
 
-// ── 6. Mark failed visits (customer unavailable) — check every hour ──────────
-cron.schedule('0 * * * *', async () => {
-  try {
-    const oneHourAgo = moment().subtract(60, 'minutes').toDate();
-    // Bookings where gardener marked 'arrived' but OTP still not verified after 45 min
-    const stuck = await Booking.findAll({
-      where: {
-        status: 'arrived',
-        gardener_arrived_at: { [Op.lt]: moment().subtract(45, 'minutes').toDate() },
-        otp_verified: false
-      }
-    });
-
-    for (const booking of stuck) {
-      await booking.update({ status: 'failed' });
-      const customer = await User.findByPk(booking.customer_id);
-      const gardener = await User.findByPk(booking.gardener_id);
-      if (customer) {
-        await sendWhatsApp(
-          customer.phone,
-          `⚠️ *GharKaMali*\nYour gardener waited at your location for ${booking.booking_number} but couldn't start the visit. Please reschedule or contact support.`
-        );
-      }
-      if (gardener) {
-        await sendWhatsApp(
-          gardener.phone,
-          `ℹ️ *GharKaMali*\nBooking ${booking.booking_number} has been marked as failed as OTP was not verified within 45 minutes.`
-        );
-      }
-    }
-    if (stuck.length > 0) console.log(`[CRON] Marked ${stuck.length} visits as failed (customer unavailable)`);
-  } catch (err) {
-    console.error('[CRON] Failed visit mark error:', err.message);
-  }
-});
+// ── 6. (replaced 16 Dec 2026) The hourly job that auto-failed any visit left
+// 'arrived' without an OTP for 45 minutes is gone. Customer no-show is now the
+// gardener's call under policy 4.4 (wait + logged contact attempts →
+// POST /gardener/jobs/:id/customer-no-show), and the dispatch tick alerts ops
+// when a visit sits 'arrived' too long (dispatchConduct.service jobAlerts).
 
 console.log('✅ All cron jobs initialized (6 scheduled tasks)');
 

@@ -325,6 +325,25 @@ const STATEMENTS = [
   // Vermicompost sold in the shop: unbranded organic manure, HSN 31010099 at
   // 0% (ruling D3) — the master rate applies once the product carries the code.
   "UPDATE products SET hsn_code = '31010099' WHERE hsn_code IS NULL AND LOWER(name) LIKE '%vermicompost%'",
+  // Dispatch fixes (16 Dec 2026): customer no-show status, one-shot alert
+  // markers, per-offer notification results, cancellation emergencies/exempt
+  // releases, and the ops offer pause (policy 5.7). booking_contact_attempts
+  // and gardener_no_shows are new tables created by sync().
+  // Keep the bookings.status list COMPLETE in this one statement (a MODIFY that
+  // drops a value in use would break those rows).
+  "ALTER TABLE bookings MODIFY COLUMN status ENUM('pending','assigned','en_route','arrived','in_progress','completed','cancelled','failed','customer_no_show') DEFAULT 'pending'",
+  'ALTER TABLE bookings ADD COLUMN dispatch_alerts JSON NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN push_status VARCHAR(20) NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN push_error VARCHAR(255) NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN fallback_status VARCHAR(20) NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN cancel_reason VARCHAR(300) NULL',
+  "ALTER TABLE dispatch_offers ADD COLUMN emergency_status ENUM('claimed','verified','rejected') NULL",
+  'ALTER TABLE dispatch_offers ADD COLUMN emergency_note VARCHAR(300) NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN emergency_reviewed_by INT NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN emergency_reviewed_at DATETIME NULL',
+  'ALTER TABLE dispatch_offers ADD COLUMN cancel_exempt TINYINT(1) NOT NULL DEFAULT 0',
+  'ALTER TABLE gardener_profiles ADD COLUMN offers_paused_at DATETIME NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN offers_paused_reason VARCHAR(255) NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

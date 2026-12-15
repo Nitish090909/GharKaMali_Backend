@@ -1,61 +1,83 @@
 // ─── WAVE DISPATCH ENGINE ─────────────────────────────────────────────────────
-// Offers unassigned on-demand bookings to gardeners in ranked waves of N
-// (policy: dispatch.wave_size, default 5). First accept wins atomically; when a
-// wave expires or everyone declines, the next wave goes out. After the
-// configured waves the radius widens once (escalation wave), then the booking
-// is marked 'unassigned' and ops + the customer are told.
+// Offers unassigned visits (one-time bookings, subscription / monthly-plan
+// visits, admin bookings) to gardeners in ranked waves. Founder rulings:
+//   • waves of policy.dispatch.wave_size (5): wave 1 = top 5, wave 2 = next 5,
+//     wave 3 = ALL remaining eligible, with the radius widened from radius_km
+//     (5) to expanded_radius_km (8) — policy 5.5 steps 2–3 folded into the
+//     last wave; then ops escalation ('unassigned'). No 4th wave.
+//   • 20-min accept window for jobs > 24 h away, 10 min within 24 h.
+//   • first accept wins atomically; accept re-checks eligibility.
+//   • ranking (decision 6 / policy 5.4): strict order — nearest first in 1-km
+//     bands, then higher rating (new gardeners rank as 4.0), then longest wait
+//     since their last job. Straight-line distance; live location if < 15 min
+//     old, else the home pin.
 //
-// Every tunable comes from gardenerPolicy.getPolicy().dispatch — editable live
-// in the admin panel. Working hours come from policy.day.shift_start/end (IST):
-// bookings that arrive outside them are 'queued' and dispatched at open.
+// WHEN a visit enters dispatch:
+//   • one-time (ondemand) bookings: as soon as they are paid (wallet at
+//     creation, online from fulfillEntity) — the booking flow promises a
+//     gardener for a slot the customer just paid for.
+//   • subscription / monthly-plan / admin visits without a preferred gardener:
+//     when the visit comes within policy.dispatch.lead_days (3) of its date —
+//     the tick sweeps them in. Monthly visits are generated a month ahead;
+//     offering them that early would ask gardeners to commit before leave and
+//     day choices are known, while 3 days still leaves room for all 3 waves
+//     (≤ 1 h at the 20-min window), ops escalation and a reschedule.
 //
-// Rounds: a booking normally lives in round 1. When a gardener cancels an
-// accepted job, re-dispatch starts round 2 (then 3, …): everyone may be offered
-// again EXCEPT gardeners with a 'cancelled' offer on this booking (the ruled
-// no-deduction cancellation policy: no fee, but you don't get the job back).
+// Rounds: a booking normally lives in round 1. Re-dispatch (gardener cancels,
+// no-show, customer reschedule, ops restart) starts round N+1: everyone may be
+// offered again EXCEPT gardeners holding a 'cancelled' offer on this booking.
+//
+// Every eligibility rule lives in dispatchEligibility.js.
 const { Op } = require('sequelize');
 const {
-  Booking, User, GardenerProfile, GardenerZone, DispatchOffer, BookingLog, sequelize
+  Booking, User, GardenerProfile, DispatchOffer, BookingLog, Subscription, BookingAddOn, AddOnService, sequelize
 } = require('../models');
 const { getPolicy } = require('./gardenerPolicy.service');
-const { nowIST } = require('../utils/time');
+const { nowIST, todayIST } = require('../utils/time');
+const elig = require('./dispatchEligibility');
 
-const ACTIVE_JOB_STATUSES = ['assigned', 'en_route', 'arrived', 'in_progress'];
+const ACTIVE_JOB_STATUSES = elig.ACTIVE_JOB_STATUSES;
 
 const log = (booking_id, meta, description) =>
   BookingLog.create({ booking_id, event_type: 'dispatched', actor_role: 'system', meta, description })
     .catch(e => console.error('[dispatch] log failed:', e.message));
 
-// ─── Geometry / time helpers ─────────────────────────────────────────────────
-function haversineKm(lat1, lon1, lat2, lon2) {
-  const toRad = d => (d * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
-  const a = Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+const notifications = () => require('./notification.service');
+
+// Customer message: in-app inbox + push. data.type routes the tap in the app.
+function tellCustomer(booking, type, title, body, extra = {}) {
+  return notifications().notifyUserEverywhere(booking.customer_id, {
+    title, body, type: 'info',
+    data: { type, booking_id: booking.id, booking_number: booking.booking_number, ...extra }
+  }).catch(e => console.error('[dispatch] customer notify failed:', e.message));
+}
+function alertOps(title, body, data = {}) {
+  return notifications().notifyAdmins({ title, body, type: 'warning', data }).catch(() => {});
 }
 
-// Is the IST wall clock inside dispatch working hours (policy.day shift)?
+// One-shot alert markers on booking.dispatch_alerts.
+function alerts(b) {
+  let a = b.dispatch_alerts;
+  if (typeof a === 'string') { try { a = JSON.parse(a); } catch { a = null; } }
+  return a && typeof a === 'object' ? a : {};
+}
+async function markAlert(b, key) {
+  const a = alerts(b);
+  if (a[key]) return false;
+  await b.update({ dispatch_alerts: { ...a, [key]: new Date().toISOString() } });
+  return true;
+}
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
 function inWorkingHours(cfg) {
   const hhmm = nowIST().format('HH:mm');
-  const start = cfg.day?.shift_start || '09:00';
-  const end = cfg.day?.shift_end || '18:00';
-  return hhmm >= start && hhmm < end;
+  return hhmm >= (cfg.day?.shift_start || '09:00') && hhmm < (cfg.day?.shift_end || '18:00');
 }
 
 // Offer window in minutes: near jobs get the short window, far jobs the long one.
 function windowMinutes(booking, d) {
-  const when = `${booking.scheduled_date}T${booking.scheduled_time || '09:00:00'}+05:30`;
-  const hoursAway = (new Date(when).getTime() - Date.now()) / 36e5;
+  const hoursAway = (elig.startMs(booking) - Date.now()) / 36e5;
   return hoursAway > d.near_threshold_hours ? d.window_minutes_far : d.window_minutes_near;
-}
-
-// IST weekday for a YYYY-MM-DD scheduled_date, in the short form the
-// engagement API stores in available_days ('mon'…'sun').
-function weekdayOf(dateStr) {
-  const names = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-  return names[new Date(`${dateStr}T12:00:00+05:30`).getUTCDay()];
 }
 
 // First comma segment of an address is usually the house/flat — mask it so the
@@ -66,142 +88,72 @@ function maskAddress(address) {
   return (parts.length > 2 ? parts.slice(1) : parts).join(', ');
 }
 
-// ─── Candidate selection + ranking ───────────────────────────────────────────
-// Returns ranked [{ user, profile, distanceKm|null, score }] eligible for this
-// booking within radiusKm, excluding `excludeIds`.
+const SERVICE_LABELS = { ondemand: 'One-time plant care', subscription: 'Monthly plan visit' };
+const timeLabel = (t) => String(t || '09:00').slice(0, 5);
+
+// ─── Ranking (policy 5.4, strict order) ──────────────────────────────────────
 async function rankedCandidates(booking, cfg, radiusKm, excludeIds) {
   const d = cfg.dispatch;
+  const { list } = await elig.eligibleGardeners(booking, cfg, { radiusKm, excludeIds, mode: 'offer' });
+  if (!list.length) return [];
 
-  const users = await User.findAll({
-    where: {
-      role: 'gardener', is_active: true, is_approved: true,
-      ...(excludeIds.length ? { id: { [Op.notIn]: excludeIds } } : {})
-    },
-    attributes: ['id', 'name', 'phone', 'fcm_token', 'latitude', 'longitude'],
-    include: [{ model: GardenerProfile, as: 'gardenerProfile', required: true }]
-  });
-
-  // Zone-roster fallback: gardeners mapped to the booking's geofence count as
-  // in-range even without usable coordinates (today's data has zones, not GPS).
-  const zoneIds = new Set();
-  if (booking.geofence_id) {
-    const rows = await GardenerZone.findAll({
-      where: { geofence_id: booking.geofence_id }, attributes: ['gardener_id']
-    });
-    rows.forEach(r => zoneIds.add(r.gardener_id));
-  }
-
-  const bLat = parseFloat(booking.service_latitude), bLng = parseFloat(booking.service_longitude);
-  const hasBookingCoords = Number.isFinite(bLat) && Number.isFinite(bLng);
-  const jobWeekday = weekdayOf(booking.scheduled_date);
-  const freshMs = (d.live_location_fresh_minutes || 15) * 60000;
-
-  const candidates = [];
-  for (const u of users) {
-    const p = u.gardenerProfile;
-
-    // Engagement-model availability rules (15 Dec ruling: fixed 9–6 by model).
-    if (!require('./gardenerOnboarding.service').isDispatchEligible(p, cfg)) continue; // ACTIVE (or legacy) + current T&C
-    const model = p.engagement_status === 'ACTIVE' ? p.engagement_model : null;
-    if (model === 'DAY_BASED') {
-      const days = Array.isArray(p.available_days)
-        ? p.available_days.map(x => String(x).toLowerCase().slice(0, 3)) : [];
-      if (!days.includes(jobWeekday)) continue;
-    } else if (model === 'COMMISSION') {
-      if (!p.is_available) continue;
-    } else if (model !== 'SALARIED') {
-      // Legacy gardener (no model yet): respect their availability toggle.
-      if (!p.is_available) continue;
-    }
-
-    // Position: live location if fresh, else base location.
-    let gLat = null, gLng = null;
-    const live = p.last_location_update && (Date.now() - new Date(p.last_location_update).getTime()) < freshMs;
-    if (live && p.current_latitude != null) { gLat = parseFloat(p.current_latitude); gLng = parseFloat(p.current_longitude); }
-    else if (u.latitude != null) { gLat = parseFloat(u.latitude); gLng = parseFloat(u.longitude); }
-
-    let distanceKm = null;
-    if (hasBookingCoords && Number.isFinite(gLat) && Number.isFinite(gLng)) {
-      distanceKm = haversineKm(bLat, bLng, gLat, gLng);
-      if (distanceKm > radiusKm) continue;
-    } else if (!zoneIds.has(u.id)) {
-      continue; // no usable geometry and not rostered to this zone
-    }
-
-    candidates.push({ user: u, profile: p, distanceKm });
-  }
-  if (!candidates.length) return [];
-
-  const ids = candidates.map(c => c.user.id);
-
-  // Reliability: offer response history, last 90 days (Laplace-smoothed).
-  const since = new Date(Date.now() - 90 * 864e5);
-  const history = await DispatchOffer.findAll({
-    where: { gardener_id: { [Op.in]: ids }, created_at: { [Op.gte]: since }, status: { [Op.in]: ['accepted', 'declined', 'expired'] } },
-    attributes: ['gardener_id', 'status']
-  });
-  const rel = {};
-  for (const o of history) {
-    rel[o.gardener_id] = rel[o.gardener_id] || { acc: 0, tot: 0 };
-    rel[o.gardener_id].tot++;
-    if (o.status === 'accepted') rel[o.gardener_id].acc++;
-  }
-
-  // Fairness: time since each candidate's last assigned job.
+  const ids = list.map(c => c.user.id);
   const lastJobs = await Booking.findAll({
     where: { gardener_id: { [Op.in]: ids }, assigned_at: { [Op.ne]: null } },
     attributes: ['gardener_id', [sequelize.fn('MAX', sequelize.col('assigned_at')), 'last_at']],
     group: ['gardener_id'], raw: true
   });
   const lastAt = Object.fromEntries(lastJobs.map(r => [r.gardener_id, new Date(r.last_at).getTime()]));
+  const band = Number(d.distance_band_km) || 1;
 
-  // Cluster: candidate already has an active job that day near this booking.
-  const sameDay = hasBookingCoords ? await Booking.findAll({
-    where: {
-      gardener_id: { [Op.in]: ids }, scheduled_date: booking.scheduled_date,
-      status: { [Op.in]: ACTIVE_JOB_STATUSES }, service_latitude: { [Op.ne]: null }
-    },
-    attributes: ['gardener_id', 'service_latitude', 'service_longitude'], raw: true
-  }) : [];
-  const clustered = new Set();
-  for (const b of sameDay) {
-    if (haversineKm(bLat, bLng, parseFloat(b.service_latitude), parseFloat(b.service_longitude)) <= 2) {
-      clustered.add(b.gardener_id);
-    }
+  for (const c of list) {
+    c.band = c.distanceKm == null ? Number.POSITIVE_INFINITY : Math.floor(c.distanceKm / band);
+    c.rating = c.profile.total_jobs > 0
+      ? (parseFloat(c.profile.rating) || d.new_gardener_rating) : d.new_gardener_rating;
+    c.lastAt = lastAt[c.user.id] || 0; // never had a job = waited longest
   }
+  list.sort((a, b) => (a.band - b.band) || (b.rating - a.rating) || (a.lastAt - b.lastAt) || (a.user.id - b.user.id));
+  list.forEach((c, i) => { c.rank = i + 1; });
+  return list;
+}
 
-  const w = d.rank_weights || {};
-  const wSum = ['proximity', 'cluster', 'quality', 'reliability', 'fairness']
-    .reduce((s, k) => s + (Number(w[k]) || 0), 0) || 1;
-
-  for (const c of candidates) {
-    const proximity = c.distanceKm == null ? 0.4 : Math.max(0, 1 - c.distanceKm / radiusKm);
-    const rating = c.profile.total_jobs > 0
-      ? (parseFloat(c.profile.rating) || d.new_gardener_rating)
-      : d.new_gardener_rating;
-    const quality = Math.min(rating / 5, 1);
-    const h = rel[c.user.id];
-    const reliability = h ? (h.acc + 2) / (h.tot + 3) : 0.8;
-    const last = lastAt[c.user.id];
-    const fairness = last ? Math.min((Date.now() - last) / (7 * 864e5), 1) : 1;
-    const cluster = clustered.has(c.user.id) ? 1 : 0;
-    c.score = ((Number(w.proximity) || 0) * proximity + (Number(w.cluster) || 0) * cluster +
-      (Number(w.quality) || 0) * quality + (Number(w.reliability) || 0) * reliability +
-      (Number(w.fairness) || 0) * fairness) / wSum;
+// ─── Offer notification (push, logged; WhatsApp fallback) ────────────────────
+async function pushOffer(offer, c, booking, minutes, service) {
+  const { notify } = require('./push.service');
+  const area = maskAddress(booking.service_address);
+  const km = c.distanceKm == null ? null : Math.round(c.distanceKm * 10) / 10;
+  let res = { success: false, reason: 'no_token' };
+  if (c.user.fcm_token) {
+    try {
+      res = await notify.newJobOffer(c.user.fcm_token, booking.booking_number, area,
+        booking.scheduled_date, timeLabel(booking.scheduled_time), km, minutes,
+        { offer_id: offer.id, booking_id: booking.id, service_type: booking.booking_type, service_label: service, expires_at: offer.expires_at?.toISOString?.() || '' });
+    } catch (e) { res = { success: false, error: e.message }; }
   }
-
-  return candidates.sort((a, b) => b.score - a.score);
+  const updates = {
+    push_status: res.success ? 'sent' : (res.reason === 'no_token' ? 'no_token' : 'failed'),
+    push_error: res.success ? null : String(res.error || res.reason || 'unknown').slice(0, 255),
+  };
+  // SMS/WhatsApp is the fallback for offers (policy 12g.1, dispatch spec §6).
+  if (!res.success && c.user.phone) {
+    try {
+      const { sendWhatsApp } = require('./otp.service');
+      const w = await sendWhatsApp(c.user.phone,
+        `🌿 *GharKaMali* New job near you: ${service}, ${booking.scheduled_date} ${timeLabel(booking.scheduled_time)}, ${area}${km != null ? ` (~${km} km)` : ''}. Open the Gardener App to accept within ${minutes} min.`);
+      updates.fallback_status = w?.success ? 'whatsapp_sent' : 'whatsapp_failed';
+    } catch { updates.fallback_status = 'whatsapp_failed'; }
+  }
+  await offer.update(updates).catch(() => {});
 }
 
 // ─── Wave emission ───────────────────────────────────────────────────────────
 // Create and push the offers of (round, wave). Returns how many went out.
-async function sendWave(booking, cfg, round, wave) {
+async function sendWave(booking, cfg, round, wave, { priorityId } = {}) {
   const d = cfg.dispatch;
-  const escalationWave = (d.waves || 3) + 1;
-  const radiusKm = wave >= escalationWave ? d.expanded_radius_km : d.radius_km;
+  const lastWave = d.waves || 3;
+  const final = wave >= lastWave;
+  const radiusKm = final ? d.expanded_radius_km : d.radius_km;
 
-  // Already offered this round (any status) never gets a second offer in it;
-  // a gardener who cancelled an accepted offer is out for ALL rounds.
   const prior = await DispatchOffer.findAll({
     where: { booking_id: booking.id }, attributes: ['gardener_id', 'round', 'status'], raw: true
   });
@@ -211,58 +163,67 @@ async function sendWave(booking, cfg, round, wave) {
   }
 
   const ranked = await rankedCandidates(booking, cfg, radiusKm, [...excluded]);
-  // Escalation wave blasts everyone still eligible in the widened radius.
-  const picked = wave >= escalationWave ? ranked : ranked.slice(0, d.wave_size || 5);
+  if (priorityId && wave === 1) {
+    const i = ranked.findIndex(c => c.user.id === priorityId);
+    if (i > 0) ranked.unshift(ranked.splice(i, 1)[0]);
+  }
+  // Final wave: everyone still eligible in the widened radius.
+  const picked = final ? ranked : ranked.slice(0, d.wave_size || 5);
   if (!picked.length) return 0;
 
   const minutes = windowMinutes(booking, d);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + minutes * 60000);
 
-  await DispatchOffer.bulkCreate(picked.map(c => ({
+  const offers = await DispatchOffer.bulkCreate(picked.map(c => ({
     booking_id: booking.id, gardener_id: c.user.id, round, wave,
     status: 'offered', offered_at: now, expires_at: expiresAt,
     distance_km: c.distanceKm == null ? null : Math.round(c.distanceKm * 100) / 100,
-    score: Math.round(c.score * 10000) / 10000,
+    score: c.rank,
     policy_version: cfg.version
   })));
+  // bulkCreate ids are not reliable on every dialect — re-read this wave's rows.
+  const rows = await DispatchOffer.findAll({ where: { booking_id: booking.id, round, wave } });
+  const byGardener = Object.fromEntries(rows.map(r => [r.gardener_id, r]));
 
-  const { notify } = require('./push.service');
-  const area = maskAddress(booking.service_address);
+  const service = SERVICE_LABELS[booking.booking_type] || 'Plant care visit';
   for (const c of picked) {
-    if (c.user.fcm_token) {
-      notify.newJobOffer(c.user.fcm_token, booking.booking_number, area,
-        booking.scheduled_date, booking.scheduled_time,
-        c.distanceKm == null ? null : Math.round(c.distanceKm * 10) / 10, minutes)
-        .catch(() => {});
-    }
+    const offer = byGardener[c.user.id];
+    if (offer) await pushOffer(offer, c, booking, minutes, service);
   }
 
-  await log(booking.id, { round, wave, radius_km: radiusKm, offered: picked.map(c => c.user.id), window_minutes: minutes },
-    `Dispatch wave ${wave} (round ${round}): offered to ${picked.length} gardener(s)`);
-  return picked.length;
+  await log(booking.id, {
+    round, wave, radius_km: radiusKm, final_wave: final, window_minutes: minutes,
+    offered: picked.map(c => ({ gardener_id: c.user.id, rank: c.rank, km: c.distanceKm == null ? null : Math.round(c.distanceKm * 100) / 100 })),
+  }, `Dispatch wave ${wave} (round ${round}): offered to ${picked.length} gardener(s)${final ? ` within ${radiusKm} km` : ''}`);
+  return offers.length;
 }
 
-// All waves exhausted — give up and escalate to ops.
+// All waves exhausted — escalate to ops and tell the customer (12c.7 / 5.5.4).
 async function finalizeUnassigned(booking) {
   await booking.update({ dispatch_state: 'unassigned' });
   await log(booking.id, { reason: 'waves_exhausted' }, 'Dispatch exhausted all waves — needs manual assignment');
-  const notificationService = require('./notification.service');
-  notificationService.notifyAdmins({
-    title: '🚨 Unassigned Booking',
-    body: `No gardener accepted booking ${booking.booking_number} (${booking.scheduled_date}). Manual assignment needed.`,
-    type: 'warning', data: { booking_id: booking.id }
-  }).catch(() => {});
-  notificationService.notifyUser(booking.customer_id, {
-    title: '🌿 Finding Your Gardener',
-    body: `We're arranging the best gardener for your visit on ${booking.scheduled_date}. Our team will confirm shortly.`,
-    type: 'info', data: { booking_id: booking.id }
-  }).catch(() => {});
+  alertOps('🚨 Unassigned Booking',
+    `No gardener accepted booking ${booking.booking_number} (${booking.scheduled_date} ${timeLabel(booking.scheduled_time)}). Assign manually, reschedule with the customer's consent, or cancel with a full refund.`,
+    { booking_id: booking.id, reason: 'waves_exhausted' });
+  tellCustomer(booking, 'dispatch_unassigned', 'No gardener available',
+    'No gardener available. We will contact you to reschedule or refund.');
 }
 
-// Current round of a booking (max round among its offers; 0 = none yet).
 async function currentRound(bookingId) {
   return (await DispatchOffer.max('round', { where: { booking_id: bookingId } })) || 0;
+}
+
+// Ops alert after N failed (declined/expired) offers in the current round.
+async function checkFailedOffers(booking, cfg, round) {
+  const limit = cfg.dispatch.failed_offers_alert || 3;
+  if (booking.dispatch_alerted_at) return;
+  const failed = await DispatchOffer.count({ where: { booking_id: booking.id, round, status: { [Op.in]: ['declined', 'expired'] } } });
+  if (failed < limit) return;
+  await booking.update({ dispatch_alerted_at: new Date() });
+  alertOps('⏳ Dispatch Struggling',
+    `Booking ${booking.booking_number} (${booking.scheduled_date} ${timeLabel(booking.scheduled_time)}): ${failed} offers declined or expired, no acceptance yet.`,
+    { booking_id: booking.id, reason: 'failed_offers', failed });
 }
 
 // Advance a booking whose current wave has fully resolved (expired/declined).
@@ -270,63 +231,126 @@ async function advance(booking, cfg) {
   const open = await DispatchOffer.count({ where: { booking_id: booking.id, status: 'offered' } });
   if (open > 0) return;
   const round = await currentRound(booking.id) || 1;
+  await checkFailedOffers(booking, cfg, round);
   const lastWave = (await DispatchOffer.max('wave', { where: { booking_id: booking.id, round } })) || 0;
-  const escalationWave = (cfg.dispatch.waves || 3) + 1;
-
-  for (let wave = lastWave + 1; wave <= escalationWave; wave++) {
+  for (let wave = lastWave + 1; wave <= (cfg.dispatch.waves || 3); wave++) {
     if (await sendWave(booking, cfg, round, wave) > 0) return;
   }
   await finalizeUnassigned(booking);
 }
 
+// May this booking be dispatched at all? One-time bookings must be paid;
+// subscription visits need their subscription active. `force` = ops override.
+async function dispatchable(booking, { force } = {}) {
+  if (booking.status !== 'pending' || booking.gardener_id) return false;
+  if (force) return true;
+  if (booking.booking_type === 'subscription') {
+    if (!booking.subscription_id) return booking.payment_status === 'paid';
+    const sub = await Subscription.findByPk(booking.subscription_id, { attributes: ['id', 'status'] });
+    return sub?.status === 'active';
+  }
+  return booking.payment_status === 'paid';
+}
+
+function withinLead(booking, cfg) {
+  if (booking.booking_type === 'ondemand') return true;
+  const lead = Math.max(0, Number(cfg.dispatch.lead_days ?? 3));
+  const limit = nowIST().add(lead, 'days').format('YYYY-MM-DD');
+  return String(booking.scheduled_date).slice(0, 10) <= limit;
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────────
 
-// Kick off (or re-kick) dispatch for a booking. Safe to call repeatedly: only
-// pending, unassigned, paid-for on-demand bookings move; anything else no-ops.
-async function startDispatch(bookingId, { round } = {}) {
+// Kick off (or re-kick) dispatch for a booking. Safe to call repeatedly.
+// opts: round (new round number), force (ops override of paid/lead checks),
+// priorityGardenerId (put first in wave 1 — the customer's previous gardener
+// after a reschedule).
+async function startDispatch(bookingId, { round, force, priorityGardenerId } = {}) {
   const booking = await Booking.findByPk(bookingId);
   if (!booking) return;
-  if (booking.booking_type !== 'ondemand' || booking.status !== 'pending' || booking.gardener_id) return;
-
+  if (!(await dispatchable(booking, { force }))) return;
   const cfg = await getPolicy();
+  if (!force && !withinLead(booking, cfg)) return; // the tick sweeps it in later
+  if (String(booking.scheduled_date).slice(0, 10) < todayIST()) {
+    // The visit date passed while it was still searching — hand it to ops.
+    if (booking.dispatch_state && booking.dispatch_state !== 'unassigned') await finalizeUnassigned(booking);
+    return;
+  }
+
+  const firstEver = !booking.dispatch_started_at;
+  if (firstEver) {
+    // 12c.7 "Created": the customer hears this once, when the search begins.
+    tellCustomer(booking, 'dispatch_searching', 'Finding a gardener', 'Finding a gardener near you.');
+  }
+
   if (!inWorkingHours(cfg)) {
     if (booking.dispatch_state !== 'queued') {
       await booking.update({ dispatch_state: 'queued', dispatch_started_at: booking.dispatch_started_at || new Date() });
       await log(booking.id, { reason: 'outside_working_hours' }, 'Dispatch queued until working hours');
     }
+    await urgentCheck(booking, cfg);
     return;
   }
 
-  // Already offering? Don't double-send; the tick advances it.
   const open = await DispatchOffer.count({ where: { booking_id: booking.id, status: 'offered' } });
   if (open > 0) return;
 
   const r = round || (await currentRound(booking.id)) + 1;
-  await booking.update({ dispatch_state: 'offering', dispatch_started_at: booking.dispatch_started_at || new Date(), dispatch_alerted_at: null });
+  const a = alerts(booking);
+  delete a.customer_30m; delete a.ops_urgent;
+  await booking.update({
+    dispatch_state: 'offering', dispatch_started_at: booking.dispatch_started_at || new Date(),
+    dispatch_alerted_at: null, dispatch_alerts: a
+  });
+  await urgentCheck(booking, cfg);
 
-  const escalationWave = (cfg.dispatch.waves || 3) + 1;
-  for (let wave = 1; wave <= escalationWave; wave++) {
-    if (await sendWave(booking, cfg, r, wave) > 0) return;
+  for (let wave = 1; wave <= (cfg.dispatch.waves || 3); wave++) {
+    if (await sendWave(booking, cfg, r, wave, { priorityId: priorityGardenerId }) > 0) return;
   }
   await finalizeUnassigned(booking);
 }
 
-// Gardener accepts an offer. First accept wins — atomic under row locks.
+// 5.5.1: alert ops at once when a job starting within N hours has no gardener.
+async function urgentCheck(booking, cfg) {
+  const hours = Number(cfg.dispatch.urgent_alert_hours ?? 2);
+  const msAway = elig.startMs(booking) - Date.now();
+  if (msAway > hours * 36e5 || booking.gardener_id) return;
+  if (await markAlert(booking, 'ops_urgent')) {
+    alertOps('🚨 Job Starting Soon — No Gardener',
+      `Booking ${booking.booking_number} starts ${booking.scheduled_date} ${timeLabel(booking.scheduled_time)} (in ${Math.max(0, Math.round(msAway / 60000))} min) and has no gardener yet.`,
+      { booking_id: booking.id, reason: 'starts_soon' });
+  }
+}
+
+// Gardener accepts an offer. First accept wins — atomic under row locks, and
+// only if the gardener is still eligible (12c.5): active, not suspended or
+// paused, not on leave, within hours/model rules, no overlapping job.
 async function accept(gardenerId, offerId) {
+  const cfg = await getPolicy();
+  const pre = await DispatchOffer.findOne({ where: { id: offerId, gardener_id: gardenerId } });
+  const preBooking = pre ? await Booking.findByPk(pre.booking_id) : null;
+  if (preBooking) await elig.jobWindow(preBooking); // warm zone cache outside the lock
+
   const result = await sequelize.transaction(async (t) => {
     const offer = await DispatchOffer.findOne({
-      where: { id: offerId, gardener_id: gardenerId },
-      transaction: t, lock: t.LOCK.UPDATE
+      where: { id: offerId, gardener_id: gardenerId }, transaction: t, lock: t.LOCK.UPDATE
     });
     if (!offer || offer.status !== 'offered') return { ok: false, code: 410, message: 'Job no longer available' };
     if (offer.expires_at && offer.expires_at < new Date()) {
-      await offer.update({ status: 'expired' }, { transaction: t });
+      await offer.update({ status: 'expired', responded_at: new Date() }, { transaction: t });
       return { ok: false, code: 410, message: 'This offer has expired' };
     }
     const booking = await Booking.findOne({ where: { id: offer.booking_id }, transaction: t, lock: t.LOCK.UPDATE });
     if (!booking || booking.status !== 'pending' || booking.gardener_id) {
       await offer.update({ status: 'revoked', responded_at: new Date() }, { transaction: t });
       return { ok: false, code: 410, message: 'Job no longer available' };
+    }
+    // Serialise this gardener's accepts so two overlapping jobs can't both land.
+    await GardenerProfile.findOne({ where: { user_id: gardenerId }, transaction: t, lock: t.LOCK.UPDATE });
+    const reason = await elig.checkGardener(gardenerId, booking, cfg, 'accept', { transaction: t });
+    if (reason) {
+      await offer.update({ status: 'revoked', responded_at: new Date() }, { transaction: t });
+      return { ok: false, code: 409, reason, message: INELIGIBLE_MESSAGES[reason] || 'You are no longer eligible for this job' };
     }
 
     await offer.update({ status: 'accepted', responded_at: new Date() }, { transaction: t });
@@ -340,28 +364,54 @@ async function accept(gardenerId, offerId) {
     return { ok: true, booking, offer };
   });
 
+  if (!result.ok && result.reason) {
+    await log(pre?.booking_id, { gardener_id: gardenerId, offer_id: offerId, reason: result.reason }, 'Accept refused — gardener no longer eligible');
+  }
   if (result.ok) {
     const { booking, offer } = result;
     await log(booking.id, { gardener_id: gardenerId, round: offer.round, wave: offer.wave, offer_id: offer.id },
       'Gardener accepted dispatch offer');
+    await revokeOverlappingOffers(gardenerId, booking, cfg);
     try {
-      const customer = await User.findByPk(booking.customer_id, { attributes: ['id', 'name', 'fcm_token', 'phone'] });
-      const gardener = await User.findByPk(gardenerId, { attributes: ['id', 'name', 'fcm_token'] });
-      const notificationService = require('./notification.service');
-      const { notify } = require('./push.service');
-      await notificationService.notifyUser(booking.customer_id, {
-        title: '✅ Gardener Assigned',
-        body: `${gardener?.name || 'A gardener'} will handle your visit on ${booking.scheduled_date}.`,
-        type: 'success', data: { booking_id: booking.id }
-      });
-      if (customer?.fcm_token) {
-        notify.custom(customer.fcm_token, '✅ Gardener Assigned',
-          `${gardener?.name || 'A gardener'} accepted your booking ${booking.booking_number}.`,
-          { type: 'gardener_assigned', booking_number: booking.booking_number }).catch(() => {});
-      }
+      const gardener = await User.findByPk(gardenerId, { attributes: ['id', 'name'] });
+      tellCustomer(booking, 'gardener_assigned', 'Gardener assigned',
+        `${gardener?.name || 'Your gardener'} will visit on ${booking.scheduled_date}, ${timeLabel(booking.scheduled_time)}.`,
+        { gardener_name: gardener?.name || null });
     } catch (e) { console.error('[dispatch] accept notify failed:', e.message); }
   }
   return result;
+}
+
+const INELIGIBLE_MESSAGES = {
+  overlapping_job: 'You already have a job at this time (including travel time).',
+  on_leave: 'You are on approved leave that day.',
+  offers_paused: 'Your job offers are paused pending an ops review.',
+  daily_capacity_full: 'You have reached the maximum jobs for that day.',
+  not_a_chosen_day: 'That day is not one of your chosen work days.',
+  ends_after_shift: 'This job would end after your shift.',
+  outside_working_hours: 'This job is outside working hours.',
+  status_suspended: 'Your account is suspended.',
+  status_exited: 'Your account is no longer active.',
+  status_pending: 'Your account is not active yet.',
+  inactive: 'Your account is not active.',
+};
+
+// After an accept, the gardener's other open offers that now clash are pulled.
+async function revokeOverlappingOffers(gardenerId, booking, cfg) {
+  try {
+    const win = await elig.jobWindow(booking);
+    const open = await DispatchOffer.findAll({
+      where: { gardener_id: gardenerId, status: 'offered' },
+      include: [{ model: Booking, as: 'booking', required: true, where: { scheduled_date: booking.scheduled_date } }]
+    });
+    for (const o of open) {
+      const w = await elig.jobWindow(o.booking);
+      if (elig.overlaps(win, w, elig.bufferMinutes(win, w, cfg.dispatch))) {
+        await o.update({ status: 'revoked', responded_at: new Date() });
+        await log(o.booking_id, { gardener_id: gardenerId, offer_id: o.id, reason: 'accepted_overlapping_job' }, 'Offer revoked — gardener took an overlapping job');
+      }
+    }
+  } catch (e) { console.error('[dispatch] overlap revoke failed:', e.message); }
 }
 
 // Gardener declines an offer; advances the wave early if everyone responded.
@@ -373,70 +423,36 @@ async function decline(gardenerId, offerId, reason) {
 
   const booking = await Booking.findByPk(offer.booking_id);
   if (booking && booking.status === 'pending' && !booking.gardener_id && booking.dispatch_state === 'offering') {
-    const cfg = await getPolicy();
-    await advance(booking, cfg);
+    await advance(booking, await getPolicy());
   }
   return { ok: true };
 }
 
-// Gardener cancels a job they had accepted. Ruled policy: no money deducted;
-// reason recorded; job re-dispatched excluding them; warnings count per month
-// and ops are alerted on the 3rd.
-async function cancelAccepted(gardenerId, bookingId, reason) {
-  const booking = await Booking.findOne({ where: { id: bookingId, gardener_id: gardenerId } });
-  if (!booking) return { ok: false, code: 404, message: 'Booking not found' };
-  if (!['assigned', 'en_route'].includes(booking.status)) {
-    return { ok: false, code: 400, message: 'This job can no longer be cancelled from the app. Contact support.' };
-  }
-  if (!reason || !String(reason).trim()) return { ok: false, code: 400, message: 'A cancellation reason is required' };
-
-  await DispatchOffer.update(
-    { status: 'cancelled', responded_at: new Date() },
-    { where: { booking_id: booking.id, gardener_id: gardenerId, status: 'accepted' } }
-  );
-  await booking.update({
-    gardener_id: null, status: 'pending', assigned_at: null, en_route_at: null,
-    dispatch_state: booking.booking_type === 'ondemand' ? 'offering' : null
-  });
-  await log(booking.id, { gardener_id: gardenerId, reason: String(reason).trim() }, 'Gardener cancelled accepted job');
-
-  // Monthly warning count (cancelled offers this calendar month, IST).
-  const monthStart = nowIST().startOf('month').toDate();
-  const count = await DispatchOffer.count({
-    where: { gardener_id: gardenerId, status: 'cancelled', responded_at: { [Op.gte]: monthStart } }
-  });
-  const notificationService = require('./notification.service');
-  notificationService.notifyUser(gardenerId, {
-    title: count === 1 ? '⚠️ Cancellation Warning' : '⚠️ Repeated Cancellations',
-    body: count === 1
-      ? 'You cancelled an accepted job. No fee was deducted, but repeated cancellations lead to an ops review.'
-      : `You have cancelled ${count} accepted jobs this month. ${count >= 3 ? 'Your account is under ops review.' : 'A 3rd cancellation triggers an ops review.'}`,
-    type: 'warning', data: { booking_id: booking.id }
-  }).catch(() => {});
-  if (count >= 3) {
-    notificationService.notifyAdmins({
-      title: '🚨 Gardener Cancellation Review',
-      body: `Gardener #${gardenerId} has cancelled ${count} accepted jobs this month (latest: ${booking.booking_number}). Review required.`,
-      type: 'warning', data: { gardener_id: gardenerId, booking_id: booking.id }
-    }).catch(() => {});
-  }
-  notificationService.notifyUser(booking.customer_id, {
-    title: '🌿 Reassigning Your Gardener',
-    body: `Your gardener for ${booking.scheduled_date} had to cancel. We're assigning a new one right away.`,
-    type: 'info', data: { booking_id: booking.id }
-  }).catch(() => {});
-
-  if (booking.booking_type === 'ondemand') {
-    const round = (await currentRound(booking.id)) + 1;
-    await startDispatch(booking.id, { round });
+// Take a job off its gardener and put it back into dispatch (new round).
+// offerStatus: 'cancelled' excludes the gardener from every later round (their
+// own cancellation / no-show); 'revoked' lets them be offered again (customer
+// reschedule). Creates the offer record when the job was assigned directly.
+async function releaseAndRedispatch(booking, gardenerId, { offerStatus = 'cancelled', cancelReason = null, exempt = false, emergency = false, priorityGardenerId = null } = {}) {
+  const now = new Date();
+  const updates = { status: offerStatus, responded_at: now, cancel_reason: cancelReason ? String(cancelReason).slice(0, 300) : null, cancel_exempt: !!exempt };
+  if (emergency) updates.emergency_status = 'claimed';
+  const [n] = await DispatchOffer.update(updates, { where: { booking_id: booking.id, gardener_id: gardenerId, status: 'accepted' } });
+  let offer = null;
+  if (n === 0) {
+    offer = await DispatchOffer.create({
+      booking_id: booking.id, gardener_id: gardenerId, round: Math.max(1, await currentRound(booking.id)), wave: 0,
+      offered_at: booking.assigned_at || now, ...updates
+    });
   } else {
-    notificationService.notifyAdmins({
-      title: '🚨 Subscription Visit Needs Gardener',
-      body: `Gardener cancelled subscription visit ${booking.booking_number} (${booking.scheduled_date}). Assign a replacement.`,
-      type: 'warning', data: { booking_id: booking.id }
-    }).catch(() => {});
+    offer = await DispatchOffer.findOne({ where: { booking_id: booking.id, gardener_id: gardenerId, status: offerStatus }, order: [['id', 'DESC']] });
   }
-  return { ok: true, cancellations_this_month: count };
+  await booking.update({
+    gardener_id: null, status: 'pending', assigned_at: null, en_route_at: null, gardener_arrived_at: null,
+    dispatch_state: null
+  });
+  const round = (await currentRound(booking.id)) + 1;
+  await startDispatch(booking.id, { round, force: true, priorityGardenerId });
+  return offer;
 }
 
 // Revoke any open offers (ops assigned manually / customer cancelled).
@@ -455,6 +471,61 @@ async function revokeOpenOffers(bookingId, { manual } = {}) {
   return n;
 }
 
+// Revoke every open offer a gardener holds (suspension, exit, model change,
+// offers paused — policy 12h). Affected bookings advance on the next tick.
+async function revokeGardenerOffers(gardenerId, reason) {
+  const open = await DispatchOffer.findAll({ where: { gardener_id: gardenerId, status: 'offered' }, attributes: ['id', 'booking_id'] });
+  if (!open.length) return 0;
+  await DispatchOffer.update({ status: 'revoked', responded_at: new Date() }, { where: { id: { [Op.in]: open.map(o => o.id) } } });
+  for (const o of open) await log(o.booking_id, { gardener_id: gardenerId, offer_id: o.id, reason }, `Offer revoked — ${reason}`);
+  return open.length;
+}
+
+// ─── Customer reschedule (Dispatch spec §14) ─────────────────────────────────
+// Called AFTER the booking row has the new date/time. If the assigned gardener
+// is still eligible at the new time, they keep the job and may release it with
+// no warning ("no obligation if the new time does not suit"). Otherwise the
+// job is released, they are told, and it re-enters dispatch. Unassigned
+// bookings already in dispatch restart with the new time.
+async function onRescheduled(booking, { previous } = {}) {
+  const cfg = await getPolicy();
+  const out = { gardener_kept: false, released_gardener_id: null, redispatched: false };
+  const gid = booking.gardener_id;
+  if (gid && ['assigned'].includes(booking.status)) {
+    const reason = await elig.checkGardener(gid, booking, cfg, 'accept');
+    const gardener = await User.findByPk(gid, { attributes: ['id', 'fcm_token', 'name'] });
+    if (!reason) {
+      out.gardener_kept = true;
+      await log(booking.id, { gardener_id: gid, previous }, 'Rescheduled — gardener still available, kept');
+      notifications().notifyUserEverywhere(gid, {
+        title: '📅 Job Rescheduled',
+        body: `Booking ${booking.booking_number} moved to ${booking.scheduled_date}, ${timeLabel(booking.scheduled_time)}. If the new time doesn't suit you, release it from My Jobs — it won't count as a cancellation.`,
+        type: 'info', data: { type: 'job_rescheduled', booking_id: booking.id, booking_number: booking.booking_number, release_free: true }
+      }).catch(() => {});
+      return out;
+    }
+    out.released_gardener_id = gid;
+    await log(booking.id, { gardener_id: gid, reason, previous }, 'Rescheduled — gardener not available at the new time, released');
+    notifications().notifyUserEverywhere(gid, {
+      title: '📅 Job Released',
+      body: `The customer moved booking ${booking.booking_number} to ${booking.scheduled_date}, ${timeLabel(booking.scheduled_time)}, which doesn't fit your schedule. It has been removed from your jobs — no action needed.`,
+      type: 'info', data: { type: 'job_released_reschedule', booking_id: booking.id, booking_number: booking.booking_number }
+    }).catch(() => {});
+    await releaseAndRedispatch(booking, gid, { offerStatus: 'revoked', cancelReason: 'customer_rescheduled', exempt: true });
+    out.redispatched = true;
+    tellCustomer(booking, 'dispatch_reassigning', 'Assigning a gardener', 'We are assigning another gardener.');
+    return out;
+  }
+  if (!gid && booking.status === 'pending' && booking.dispatch_state) {
+    await revokeOpenOffers(booking.id);
+    await booking.update({ dispatch_state: null });
+    const round = (await currentRound(booking.id)) + 1;
+    await startDispatch(booking.id, { round });
+    out.redispatched = true;
+  }
+  return out;
+}
+
 // ─── The tick — cron every minute + lazy on gardener reads ───────────────────
 let ticking = false;
 async function tick() {
@@ -462,16 +533,20 @@ async function tick() {
   ticking = true;
   try {
     const cfg = await getPolicy();
+    const d = cfg.dispatch;
     const now = new Date();
 
-    // 1. Expire overdue offers.
-    await DispatchOffer.update(
-      { status: 'expired', responded_at: now },
-      { where: { status: 'offered', expires_at: { [Op.lt]: now } } }
-    );
+    // 1. Expire overdue offers (logged per booking, 12c.6).
+    const overdue = await DispatchOffer.findAll({ where: { status: 'offered', expires_at: { [Op.lt]: now } }, attributes: ['id', 'booking_id', 'gardener_id'] });
+    if (overdue.length) {
+      await DispatchOffer.update({ status: 'expired', responded_at: now }, { where: { id: { [Op.in]: overdue.map(o => o.id) } } });
+      const byBooking = {};
+      overdue.forEach(o => { (byBooking[o.booking_id] = byBooking[o.booking_id] || []).push(o.gardener_id); });
+      for (const [bid, gids] of Object.entries(byBooking)) await log(Number(bid), { expired: gids }, `${gids.length} offer(s) expired`);
+    }
 
     // 2. Halfway reminders on still-open offers.
-    if (cfg.dispatch.halfway_reminder) {
+    if (d.halfway_reminder) {
       const open = await DispatchOffer.findAll({
         where: { status: 'offered', reminded_at: null },
         include: [
@@ -504,8 +579,24 @@ async function tick() {
       }
     }
 
-    // 4. Advance 'offering' bookings with no open offers; start 'queued' ones.
     const inHours = inWorkingHours(cfg);
+
+    // 4. Sweep in visits that never entered dispatch: subscription / admin
+    // visits reaching the lead window, and any paid one-time booking missed.
+    const leadLimit = nowIST().add(Math.max(0, Number(d.lead_days ?? 3)), 'days').format('YYYY-MM-DD');
+    const fresh = await Booking.findAll({
+      where: {
+        status: 'pending', gardener_id: null, dispatch_state: null,
+        scheduled_date: { [Op.gte]: todayIST(), [Op.lte]: leadLimit },
+        [Op.or]: [{ booking_type: 'subscription' }, { payment_status: 'paid' }]
+      },
+      attributes: ['id'], limit: 200
+    });
+    for (const b of fresh) {
+      try { await startDispatch(b.id); } catch (e) { console.error(`[dispatch] sweep start failed for ${b.id}:`, e.message); }
+    }
+
+    // 5. Advance 'offering' bookings with no open offers; start 'queued' ones.
     const active = await Booking.findAll({
       where: { dispatch_state: { [Op.in]: ['offering', 'queued'] }, status: 'pending', gardener_id: null }
     });
@@ -519,24 +610,42 @@ async function tick() {
       } catch (e) { console.error(`[dispatch] tick advance failed for booking ${b.id}:`, e.message); }
     }
 
-    // 5. Ops alert: dispatch running too long without an acceptance.
-    const alertMs = (cfg.dispatch.alert_after_minutes || 30) * 60000;
+    // 6. Searching too long (30 min): ops alert (unless the failed-offers alert
+    // already went) + the customer's "still searching" message (12c.7).
+    const alertMs = (d.alert_after_minutes || 30) * 60000;
     const stuck = await Booking.findAll({
       where: {
-        dispatch_state: 'offering', status: 'pending', gardener_id: null, dispatch_alerted_at: null,
+        dispatch_state: { [Op.in]: ['offering', 'queued'] }, status: 'pending', gardener_id: null,
         dispatch_started_at: { [Op.lt]: new Date(now.getTime() - alertMs) }
       }
     });
     for (const b of stuck) {
-      await b.update({ dispatch_alerted_at: now });
-      require('./notification.service').notifyAdmins({
-        title: '⏳ Dispatch Taking Long',
-        body: `Booking ${b.booking_number} has had no acceptance for ${cfg.dispatch.alert_after_minutes} minutes.`,
-        type: 'warning', data: { booking_id: b.id }
-      }).catch(() => {});
+      if (!b.dispatch_alerted_at) {
+        await b.update({ dispatch_alerted_at: now });
+        alertOps('⏳ Dispatch Taking Long',
+          `Booking ${b.booking_number} has had no acceptance for ${d.alert_after_minutes} minutes.`,
+          { booking_id: b.id, reason: 'slow' });
+      }
+      if (await markAlert(b, 'customer_30m')) {
+        tellCustomer(b, 'dispatch_still_searching', 'Still searching', 'Still searching. We will update you.');
+      }
     }
 
-    // 6. Stale 'unassigned' / 'queued' bookings whose status changed → tidy.
+    // 7. Jobs starting within the urgent window with no gardener.
+    const urgentLimit = nowIST().add(Number(d.urgent_alert_hours ?? 2), 'hours');
+    const soon = await Booking.findAll({
+      where: {
+        status: 'pending', gardener_id: null, dispatch_state: { [Op.ne]: null },
+        scheduled_date: { [Op.in]: [todayIST(), urgentLimit.format('YYYY-MM-DD')] }
+      }
+    });
+    for (const b of soon) await urgentCheck(b, cfg);
+
+    // 8. Assigned-job alerts: 1-hour prompt, no-travel ops alert, gardener
+    // no-show, customer wait over, visit stuck after arrival.
+    await require('./dispatchConduct.service').jobAlerts(cfg).catch(e => console.error('[dispatch] job alerts failed:', e.message));
+
+    // 9. Stale states whose gardener got set elsewhere → tidy.
     await Booking.update({ dispatch_state: 'assigned' }, {
       where: { dispatch_state: { [Op.in]: ['offering', 'queued', 'unassigned'] }, gardener_id: { [Op.ne]: null } }
     });
@@ -548,6 +657,8 @@ async function tick() {
 }
 
 // Open offers for one gardener, app-ready (lazy-expires their stale ones first).
+// Offer cards show service, area, slot, distance, earning and customer notes —
+// never the full address or the customer's phone (shown only after accepting).
 async function openOffersFor(gardenerId) {
   const now = new Date();
   await DispatchOffer.update(
@@ -558,7 +669,9 @@ async function openOffersFor(gardenerId) {
     where: { gardener_id: gardenerId, status: 'offered' },
     include: [{
       model: Booking, as: 'booking',
-      attributes: ['id', 'booking_number', 'scheduled_date', 'scheduled_time', 'plant_count', 'service_address', 'base_amount', 'status', 'gardener_id']
+      attributes: ['id', 'booking_number', 'booking_type', 'scheduled_date', 'scheduled_time', 'plant_count', 'service_address',
+        'base_amount', 'status', 'gardener_id', 'customer_notes', 'vermicompost_kg', 'geofence_id', 'zone_id', 'extra_time_minutes'],
+      include: [{ model: BookingAddOn, as: 'addons', attributes: ['quantity'], include: [{ model: AddOnService, as: 'addon', attributes: ['name'] }] }]
     }],
     order: [['expires_at', 'ASC']]
   });
@@ -570,25 +683,41 @@ async function openOffersFor(gardenerId) {
     sharePct = cfg.commission?.job_share_pct ?? null;
   }
 
-  return offers
-    .filter(o => o.booking && o.booking.status === 'pending' && !o.booking.gardener_id)
-    .map(o => ({
+  const out = [];
+  for (const o of offers) {
+    const b = o.booking;
+    if (!b || b.status !== 'pending' || b.gardener_id) continue;
+    const win = await elig.jobWindow(b);
+    out.push({
       id: o.id,
-      booking_number: o.booking.booking_number,
-      scheduled_date: o.booking.scheduled_date,
-      scheduled_time: o.booking.scheduled_time,
-      plant_count: o.booking.plant_count,
-      area: maskAddress(o.booking.service_address),
+      booking_id: b.id,
+      booking_number: b.booking_number,
+      service_type: b.booking_type,
+      service_label: SERVICE_LABELS[b.booking_type] || 'Plant care visit',
+      addons: (b.addons || []).map(a => ({ name: a.addon?.name || 'Add-on', quantity: a.quantity })),
+      vermicompost_kg: b.vermicompost_kg || null,
+      customer_notes: b.customer_notes || null,
+      scheduled_date: b.scheduled_date,
+      scheduled_time: b.scheduled_time,
+      duration_minutes: win.duration,
+      plant_count: b.plant_count,
+      area: maskAddress(b.service_address),
       distance_km: o.distance_km == null ? null : parseFloat(o.distance_km),
       wave: o.wave,
       offered_at: o.offered_at,
       expires_at: o.expires_at,
       earning_estimate: sharePct != null
-        ? Math.round((parseFloat(o.booking.base_amount) || 0) * sharePct) / 100
+        ? Math.round((parseFloat(b.base_amount) || 0) * sharePct) / 100
         : null
-    }));
+    });
+  }
+  return out;
 }
 
 module.exports = {
-  startDispatch, tick, accept, decline, cancelAccepted, revokeOpenOffers, openOffersFor
+  startDispatch, tick, accept, decline, revokeOpenOffers, revokeGardenerOffers, openOffersFor,
+  releaseAndRedispatch, onRescheduled, currentRound, tellCustomer, alertOps, markAlert, alerts, log,
+  maskAddress, timeLabel, INELIGIBLE_MESSAGES,
+  // Kept for existing callers; implemented in dispatchConduct.service.
+  cancelAccepted: (...a) => require('./dispatchConduct.service').cancelAccepted(...a),
 };

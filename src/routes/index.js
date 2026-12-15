@@ -2454,6 +2454,18 @@ router.get('/admin/dispatch', authenticate, authorize('admin', 'supervisor'), zo
     || (b.dispatchOffers || []).some((o) => sc.gardenerSet.has(Number(o.gardener_id)))),
   dispatchCtrl.monitor);
 router.post('/admin/dispatch/:bookingId/restart', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking', 'bookingId'), dispatchCtrl.restart);
+router.post('/gardener/jobs/:bookingId/contact-attempt', authenticate, authorize('gardener'), dispatchCtrl.logContactAttempt);
+router.get('/gardener/jobs/:bookingId/contact-attempts', authenticate, authorize('gardener'), dispatchCtrl.contactAttempts);
+router.post('/gardener/jobs/:bookingId/customer-no-show', authenticate, authorize('gardener'), dispatchCtrl.customerNoShow);
+router.get('/admin/dispatch/cancellations', authenticate, authorize('admin', 'supervisor'),
+  scope.filterList(scope.at('data', 'cancellations'), scope.inTeam('gardener_id')), dispatchCtrl.listCancellations);
+router.post('/admin/dispatch/cancellations/:offerId/emergency', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('dispatchOffer', 'offerId'), dispatchCtrl.reviewEmergency);
+router.post('/admin/gardeners/:id/offers-pause', authenticate, authorize('admin'), dispatchCtrl.pauseOffers);
+router.post('/admin/gardeners/:id/offers-pause/clear', authenticate, authorize('admin'), dispatchCtrl.clearOffersPause);
+router.get('/admin/dispatch/no-shows', authenticate, authorize('admin', 'supervisor'), scope.filterList(scope.at('data'), scope.inTeam('gardener_id')), dispatchCtrl.listNoShows);
+router.post('/admin/dispatch/no-shows/:id/excuse', authenticate, authorize('admin'), dispatchCtrl.excuseNoShow);
+router.post('/admin/bookings/:bookingId/gardener-no-show', authenticate, authorize('admin', 'supervisor'), scope.guardEntity('booking', 'bookingId'), dispatchCtrl.markGardenerNoShow);
+router.post('/admin/gardeners/:id/hearing', authenticate, authorize('admin'), dispatchCtrl.recordHearing);
 
 router.get('/gardener/profile', authenticate, authorize('gardener'), async (req, res) => {
   try {
