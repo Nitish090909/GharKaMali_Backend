@@ -52,7 +52,7 @@ const MODULES = [
   { key: 'operations',    label: 'Field Ops & Attendance',    prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'attendance', 'leaves'] },
   { key: 'subscriptions', label: 'Subscriptions',             prefixes: ['subscriptions', 'manual-plans'] },
   { key: 'customers',     label: 'Customers & Plant History', prefixes: ['customers', 'plants'] },
-  { key: 'staff',         label: 'Gardeners & Supervisors',   prefixes: ['gardeners', 'supervisors', 'gardener-policy'] },
+  { key: 'staff',         label: 'Gardeners & Supervisors',   prefixes: ['gardeners', 'supervisors', 'gardener-policy', 'payouts', 'gardener-referrals'] },
   { key: 'payouts',       label: 'Payouts, Tips & Rewards',   prefixes: ['payouts', 'withdrawals', 'rewards', 'tips'] },
   { key: 'payments',      label: 'Payments & Transactions',   prefixes: ['payments'] },
   { key: 'invoices',      label: 'Invoices',                  prefixes: ['manual-invoice', 'manual-invoices'] },

@@ -935,6 +935,14 @@ exports.updateBookingStatus = async (req, res) => {
     }
 
     await booking.update(updates);
+
+    // Policy v1.1 earnings: job share (commission model) + compost commission
+    // accrue once the completed status is persisted. Idempotent, best-effort.
+    if (status === 'completed') {
+      require('../services/gardenerEarnings.service').accrueForCompletedBooking(booking.id)
+        .catch(e => console.error('[earnings] completion accrual failed:', e.message));
+    }
+
     res.json({ success: true, message: 'Status updated', data: booking });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

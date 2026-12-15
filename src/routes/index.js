@@ -14,6 +14,7 @@ const taglineCtrl = require('../controllers/tagline.controller');
 const bannerCtrl = require('../controllers/banner.controller');
 const engagementCtrl = require('../controllers/gardenerEngagement.controller');
 const dispatchCtrl = require('../controllers/dispatch.controller');
+const payoutCtrl = require('../controllers/gardenerPayout.controller');
 const fieldCtrl = require('../controllers/field.controller');
 const { dateRangeWhere } = require('../utils/dateRange');
 
@@ -2020,6 +2021,19 @@ router.get('/admin/gardener-policy/engagements', authenticate, authorize('admin'
 router.patch('/admin/gardeners/:id/engagement', authenticate, authorize('admin'), engagementCtrl.updateEngagement);
 router.get('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.getFeeLedger);
 router.post('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.recordFee);
+
+// ─── GARDENER EARNINGS & MONTHLY PAYOUTS (policy v1.1 pay models) ────────────
+router.get('/gardener/earnings', authenticate, authorize('gardener'), payoutCtrl.myEarnings);
+router.get('/gardener/statements', authenticate, authorize('gardener'), payoutCtrl.myStatements);
+router.get('/gardener/statements/:id', authenticate, authorize('gardener'), payoutCtrl.myStatementDetail);
+router.get('/admin/payouts/statements', authenticate, authorize('admin'), payoutCtrl.listStatements);
+router.post('/admin/payouts/generate', authenticate, authorize('admin'), payoutCtrl.generate);
+router.patch('/admin/payouts/statements/:id/pay', authenticate, authorize('admin'), payoutCtrl.markPaid);
+router.get('/admin/payouts/gardeners/:id/earnings', authenticate, authorize('admin'), payoutCtrl.gardenerEarnings);
+router.post('/admin/payouts/gardeners/:id/adjustment', authenticate, authorize('admin'), payoutCtrl.addAdjustment);
+router.get('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.listReferrals);
+router.post('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.createReferral);
+router.delete('/admin/gardener-referrals/:id', authenticate, authorize('admin'), payoutCtrl.cancelReferral);
 
 // ─── WAVE DISPATCH (job offers in ranked waves; first accept wins) ───────────
 router.get('/gardener/offers', authenticate, authorize('gardener'), dispatchCtrl.myOffers);

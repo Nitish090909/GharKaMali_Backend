@@ -341,3 +341,61 @@ cron.schedule('* * * * *', async () => {
     console.error('[CRON] Dispatch tick error:', err.message);
   }
 });
+
+// ── Gardener earnings & payout cycle (Policy v1.1) — all IST-anchored ────────
+// Nightly sweep: (re)accrue today's day-based attendance pay (idempotent).
+cron.schedule('30 21 * * *', async () => {
+  try {
+    const n = await require('./gardenerEarnings.service').sweepAttendance();
+    console.log(`[CRON] Attendance earnings sweep: ${n} row(s) checked`);
+  } catch (err) { console.error('[CRON] Attendance sweep error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// Daily: referral month-1 / month-6 bonuses that have come due.
+cron.schedule('0 8 * * *', async () => {
+  try {
+    const n = await require('./gardenerEarnings.service').runReferralMilestones();
+    if (n) console.log(`[CRON] Referral milestones awarded: ${n}`);
+  } catch (err) { console.error('[CRON] Referral milestone error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// Day 2: claims close today — remind active gardeners to raise missed items.
+cron.schedule('0 9 2 * *', async () => {
+  try {
+    const { GardenerProfile } = require('../models');
+    const notificationService = require('./notification.service');
+    const active = await GardenerProfile.findAll({ where: { engagement_status: 'ACTIVE' }, attributes: ['user_id'] });
+    for (const g of active) {
+      await notificationService.notifyUser(g.user_id, {
+        title: '🗓️ Payout Claims Close Today',
+        body: 'Last month\'s earning claims close today. Check your earnings and raise any missing item with your supervisor now.',
+        type: 'info', data: {}
+      }).catch(() => {});
+    }
+    console.log(`[CRON] Claims-close reminder sent to ${active.length} gardener(s)`);
+  } catch (err) { console.error('[CRON] Claims reminder error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// Day 4: issue last month's statements.
+cron.schedule('0 9 4 * *', async () => {
+  try {
+    const r = await require('./gardenerEarnings.service').generateStatements();
+    console.log(`[CRON] Statements ${r.period}: ${r.created} created, ${r.skipped} skipped, ${r.errors} errors`);
+  } catch (err) { console.error('[CRON] Statement generation error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
+// Day 7: payment due — tell ops what is still unpaid.
+cron.schedule('0 9 7 * *', async () => {
+  try {
+    const { GardenerStatement } = require('../models');
+    const unpaid = await GardenerStatement.findAll({ where: { status: 'issued' } });
+    if (!unpaid.length) return;
+    const total = unpaid.reduce((s, x) => s + x.net_paise, 0);
+    await require('./notification.service').notifyAdmins({
+      title: '💸 Gardener Payouts Due Today',
+      body: `${unpaid.length} statement(s) unpaid, total ₹${(total / 100).toFixed(0)}. Mark them paid from the Payouts page once transferred.`,
+      type: 'warning', data: {}
+    });
+    console.log(`[CRON] Payout-due alert: ${unpaid.length} unpaid statements`);
+  } catch (err) { console.error('[CRON] Payout-due alert error:', err.message); }
+}, { timezone: 'Asia/Kolkata' });

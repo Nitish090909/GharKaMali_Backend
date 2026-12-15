@@ -345,6 +345,13 @@ exports.checkout = async (req, res) => {
       checkout_lng: isNaN(lng) ? null : lng,
       hours: hours.toFixed(2)
     });
+
+    // Day-based (model C) pay accrues on checkout: full day / partial day /
+    // overtime / milestone, per live policy. Idempotent, best-effort — the
+    // nightly sweep re-runs it for anything missed here.
+    require('../services/gardenerEarnings.service').accrueAttendanceDay(row.id)
+      .catch(e => console.error('[earnings] checkout accrual failed:', e.message));
+
     res.json({ success: true, message: 'Checked out', data: row });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

@@ -105,6 +105,76 @@ const GardenerFeeLedger = sequelize.define('GardenerFeeLedger', {
   recorded_by_name: { type: DataTypes.STRING(100) }
 }, { tableName: 'gardener_fee_ledger', underscored: true });
 
+// ─── GARDENER EARNINGS LEDGER (Policy v1.1 pay models) ───────────────────────
+// One row per earning/deduction event, accrued as work happens and rolled into
+// a monthly GardenerStatement on the policy's statement day. amount_paise is
+// signed: deductions are negative. The unique (gardener, type, source) index
+// makes every automatic accrual idempotent — hooks and sweeps can re-run.
+const GardenerEarning = sequelize.define('GardenerEarning', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  period: { type: DataTypes.STRING(7), allowNull: false },     // IST month 'YYYY-MM' it accrues to
+  entry_type: {
+    type: DataTypes.ENUM('job_share', 'compost_commission', 'day_pay', 'partial_day', 'overtime',
+      'milestone_bonus', 'referral_m1', 'referral_m6', 'salary', 'rating_deduction', 'adjustment'),
+    allowNull: false
+  },
+  amount_paise: { type: DataTypes.INTEGER, allowNull: false },
+  source_type: { type: DataTypes.STRING(20) },                 // booking | attendance | referral | statement | period
+  source_id: { type: DataTypes.INTEGER },
+  statement_id: { type: DataTypes.INTEGER },                   // set when rolled into a statement
+  notes: { type: DataTypes.STRING(255) },
+  meta: { type: DataTypes.JSON },
+  created_by: { type: DataTypes.INTEGER },                     // admin, for manual adjustments
+  policy_version: { type: DataTypes.INTEGER }
+}, {
+  tableName: 'gardener_earnings',
+  underscored: true,
+  indexes: [
+    { unique: true, fields: ['gardener_id', 'entry_type', 'source_type', 'source_id'], name: 'uniq_gardener_earning_source' },
+    { fields: ['gardener_id', 'period'], name: 'idx_gardener_earning_period' }
+  ]
+});
+
+// ─── GARDENER MONTHLY STATEMENT ───────────────────────────────────────────────
+// Payout cadence (policy.payout): claims close on the 2nd, statement issued on
+// the 4th for the previous month, payment made by the 7th (ops marks paid).
+const GardenerStatement = sequelize.define('GardenerStatement', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  period: { type: DataTypes.STRING(7), allowNull: false },     // 'YYYY-MM'
+  engagement_model: { type: DataTypes.STRING(20) },
+  gross_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  deduction_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },  // positive number
+  net_paise: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  rating_avg: { type: DataTypes.DECIMAL(3, 2) },               // 90-day window at issue time
+  rating_count: { type: DataTypes.INTEGER, defaultValue: 0 },
+  breakdown: { type: DataTypes.JSON },                         // totals per entry_type + counts
+  status: { type: DataTypes.ENUM('issued', 'paid'), allowNull: false, defaultValue: 'issued' },
+  issued_at: { type: DataTypes.DATE },
+  paid_at: { type: DataTypes.DATE },
+  paid_by: { type: DataTypes.INTEGER },
+  payment_reference: { type: DataTypes.STRING(100) },
+  policy_version: { type: DataTypes.INTEGER }
+}, {
+  tableName: 'gardener_statements',
+  underscored: true,
+  indexes: [{ unique: true, fields: ['gardener_id', 'period'], name: 'uniq_gardener_statement_period' }]
+});
+
+// ─── GARDENER REFERRAL (₹ bonus at month 1 and month 6, 9-month window) ──────
+const GardenerReferral = sequelize.define('GardenerReferral', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  referrer_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  referred_id: { type: DataTypes.INTEGER, allowNull: false, unique: true, references: { model: 'users', key: 'id' } },
+  referred_joined_at: { type: DataTypes.DATEONLY, allowNull: false },
+  status: { type: DataTypes.ENUM('active', 'completed', 'cancelled'), allowNull: false, defaultValue: 'active' },
+  m1_paid_at: { type: DataTypes.DATE },
+  m6_paid_at: { type: DataTypes.DATE },
+  notes: { type: DataTypes.STRING(255) },
+  created_by: { type: DataTypes.INTEGER }
+}, { tableName: 'gardener_referrals', underscored: true });
+
 // ─── DISPATCH OFFER ───────────────────────────────────────────────────────────
 // One row per job offer pushed to one gardener during wave dispatch. A booking
 // accumulates offers across waves (1..N within a round) and rounds (a round
@@ -1345,6 +1415,12 @@ Booking.hasMany(BookingTracking, { foreignKey: 'booking_id', as: 'tracking' });
 Booking.hasMany(DispatchOffer, { foreignKey: 'booking_id', as: 'dispatchOffers' });
 DispatchOffer.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 DispatchOffer.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
+GardenerEarning.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
+GardenerEarning.belongsTo(GardenerStatement, { foreignKey: 'statement_id', as: 'statement' });
+GardenerStatement.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
+GardenerStatement.hasMany(GardenerEarning, { foreignKey: 'statement_id', as: 'entries' });
+GardenerReferral.belongsTo(User, { foreignKey: 'referrer_id', as: 'referrer' });
+GardenerReferral.belongsTo(User, { foreignKey: 'referred_id', as: 'referred' });
 
 Subscription.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
 Subscription.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
@@ -1494,6 +1570,9 @@ ManualInvoice.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subs
 
 module.exports = {
   DispatchOffer,
+  GardenerEarning,
+  GardenerStatement,
+  GardenerReferral,
   ManualInvoice,
   InvoiceCounter,
   IssuedInvoice,

@@ -224,6 +224,24 @@ exports.gardenerRegister = async (req, res) => {
     const user = await User.create({ name, phone, email, role: 'gardener', is_active: true, is_approved: false, referral_code: referralCode });
     const profile = await GardenerProfile.create({ user_id: user.id, experience_years: experience_years || 0, bio: bio || '' });
 
+    // Referral capture (policy v1.1 §referrals): an existing gardener's code
+    // links the two so the month-1/month-6 bonuses accrue automatically.
+    if (req.body.referral_code && String(req.body.referral_code).trim()) {
+      try {
+        const referrer = await User.findOne({
+          where: { referral_code: String(req.body.referral_code).trim().toUpperCase(), role: 'gardener' }
+        });
+        if (referrer && referrer.id !== user.id) {
+          const { GardenerReferral } = require('../models');
+          await user.update({ referred_by: referrer.id });
+          await GardenerReferral.create({
+            referrer_id: referrer.id, referred_id: user.id,
+            referred_joined_at: new Date().toISOString().slice(0, 10)
+          });
+        }
+      } catch (e) { console.error('[referral] capture at registration failed:', e.message); }
+    }
+
     // Suggest service geofences (will be verified/active after admin approval)
     if (service_zone_ids) {
       const { GardenerZone } = require('../models');
