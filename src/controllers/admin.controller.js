@@ -491,6 +491,8 @@ exports.approveGardener = async (req, res) => {
 exports.rejectGardener = async (req, res) => {
   try {
     const { user_id, reason } = req.body;
+    // Outstanding company tools block deactivation unless forced with a reason.
+    if (!await require('./asset.controller').guardDeactivation(req, res, user_id)) return;
     await User.update({ is_active: false }, { where: { id: user_id } });
     res.json({ success: true, message: 'Gardener rejected' });
   } catch (err) {
@@ -514,6 +516,8 @@ exports.deleteGardener = async (req, res) => {
         message: `Cannot delete gardener with ${activeBookings} active/pending booking(s). Reassign or cancel them first.`
       });
     }
+    // Outstanding company tools block deletion unless forced with a reason.
+    if (!await require('./asset.controller').guardDeactivation(req, res, user.id)) return;
 
     // A gardener with ANY history (completed bookings, payouts, rewards, tips)
     // is referenced by financial/legal records — invoices carry their name and
@@ -1042,6 +1046,8 @@ exports.updateGardener = async (req, res) => {
     const gardener = await User.findByPk(req.params.id);
     if (!gardener || gardener.role !== 'gardener') return res.status(404).json({ success: false, message: 'Gardener not found' });
 
+    const deactivating = is_active !== undefined && (is_active === false || is_active === 'false' || is_active === 0) && gardener.is_active;
+    if (deactivating && !await require('./asset.controller').guardDeactivation(req, res, gardener.id)) return;
     if (is_active !== undefined) await gardener.update({ is_active });
 
     if (supervisor_id !== undefined) {
