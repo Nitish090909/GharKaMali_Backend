@@ -96,7 +96,23 @@ exports.getChecklist = async (req, res) => {
       where: { service_type },
       defaults: { items: DEFAULT_CHECKLIST_ITEMS }
     });
-    res.json({ success: true, data: { service_type: template.service_type, items: template.items || [] } });
+    // Pest control (ruling D4): inspection on every visit; the paid treatment
+    // item is required only on a booking that paid for it (?booking_id=).
+    const pest = require('../services/pestControl.service');
+    let ctx = null;
+    if (req.query.booking_id) {
+      const booking = await findOwnBooking(req.query.booking_id, req.user.id);
+      if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
+      ctx = await pest.pestContext(booking);
+    }
+    res.json({
+      success: true,
+      data: {
+        service_type: template.service_type,
+        items: pest.checklistItems(template.items || [], ctx),
+        ...(ctx ? { pest_control: ctx } : {}),
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
