@@ -12,6 +12,10 @@ const moment = require('moment');
 // ───────────────────────────────────────────────────────────────────────────
 const DEFAULT_INSTANT_ETA_MINUTES = 50;
 
+// Visit statuses in which the assigned gardener may see the customer's phone
+// (founder decision 5): after accepting, until the visit is closed.
+const GARDENER_CONTACT_STATUSES = ['assigned', 'en_route', 'arrived', 'in_progress'];
+
 // IST helpers — the server runs in UTC, so any wall-clock slot/date must be
 // computed in IST to match the IST-stored booking timestamps. See utils/time.js.
 const { IST_OFFSET_MINUTES, nowIST } = require('../utils/time');
@@ -122,7 +126,28 @@ exports.checkAvailability = async (req, res) => {
       if (zoneCount === 0) noGardenersInZone = true;
     }
 
-    const slots = await checkGardenerAvailabilityInternal(date, gardener_id, geofence_id);
+    // Slots come from the dispatch eligibility rules (working hours, models,
+    // leave, overlaps + travel buffer, daily capacity) so the website/app only
+    // offer slots that createBooking will accept (One-Time spec §4).
+    const lat = req.query.service_latitude ?? req.query.lat ?? req.query.latitude;
+    const lng = req.query.service_longitude ?? req.query.lng ?? req.query.longitude;
+    let slots;
+    if (geofence_id || (lat != null && lng != null)) {
+      const elig = require('../services/dispatchEligibility');
+      const cfg = await require('../services/gardenerPolicy.service').getPolicy();
+      const base = { id: null, geofence_id: geofence_id ? parseInt(geofence_id) : null, service_latitude: lat, service_longitude: lng, booking_type: 'ondemand' };
+      if (gardener_id) {
+        slots = [];
+        for (const s of elig.STANDARD_SLOTS) {
+          const r = await elig.checkGardener(parseInt(gardener_id), { ...base, scheduled_date: date, scheduled_time: `${s}:00` }, cfg, 'plan');
+          if (!r) slots.push(s);
+        }
+      } else {
+        slots = await elig.openSlots(base, date, cfg);
+      }
+    } else {
+      slots = await checkGardenerAvailabilityInternal(date, gardener_id, geofence_id);
+    }
     res.json({
       success: true,
       data: slots,
@@ -350,28 +375,44 @@ exports.createBooking = async (req, res) => {
     // profile row FOR UPDATE before checking their slot, so concurrent requests
     // targeting the same gardener serialize — the second one waits for the first
     // to commit, then sees the just-created booking in its conflict check.
+    // ── Server-side slot recheck (One-Time spec §4/§7) ───────────────────────
+    // A preferred gardener who is free takes the job directly; otherwise at
+    // least one eligible gardener must be free at that date/time (dispatch
+    // eligibility + daily capacity), or the slot is refused with alternatives.
+    const elig = require('../services/dispatchEligibility');
+    const policyCfg = await require('../services/gardenerPolicy.service').getPolicy();
+    const slotProbe = {
+      id: null, booking_type: 'ondemand', scheduled_date, scheduled_time: scheduled_time ? String(scheduled_time) : null,
+      geofence_id: activeZoneId, zone_id: activeZoneId, service_latitude, service_longitude, extra_time_minutes: 0,
+    };
+    let preferredOk = false;
+    if (preferred_gardener_id) {
+      const inZone = await GardenerZone.findOne({ where: { gardener_id: preferred_gardener_id, geofence_id: activeZoneId } });
+      preferredOk = !!inZone && !(await elig.checkGardener(parseInt(preferred_gardener_id), slotProbe, policyCfg, 'plan'));
+    }
+    if (!preferredOk) {
+      const slot = await elig.slotOpen(slotProbe, policyCfg);
+      if (!slot.open) {
+        const alternatives = await elig.slotAlternatives(slotProbe, policyCfg);
+        return res.status(409).json({
+          success: false,
+          code: 'SLOT_UNAVAILABLE',
+          message: 'No gardener is free at this time. Please choose another slot.',
+          data: { alternatives },
+        });
+      }
+    }
+
     let gardener_id = null;
     let booking;
     try {
       booking = await sequelize.transaction(async (t) => {
         // Helper: lock the gardener's profile row, then check they're free at the
         // requested date/time (2-hr window). The lock is what serializes racers.
+        // Same rules as dispatch: overlap + travel buffer, hours, leave, capacity.
         const isGardenerFreeAtSlot = async (gId) => {
           await GardenerProfile.findOne({ where: { user_id: gId }, transaction: t, lock: t.LOCK.UPDATE });
-          const conflicts = await Booking.findAll({
-            where: {
-              gardener_id: gId,
-              scheduled_date,
-              status: { [Op.notIn]: ['cancelled', 'failed'] }
-            },
-            attributes: ['scheduled_time'],
-            transaction: t
-          });
-          const requestedMins = moment(scheduled_time, 'HH:mm');
-          return !conflicts.some(b => {
-            const bookingMins = moment(b.scheduled_time, 'HH:mm:ss');
-            return Math.abs(requestedMins.diff(bookingMins, 'minutes')) < 120;
-          });
+          return !(await elig.checkGardener(parseInt(gId), slotProbe, policyCfg, 'plan', { transaction: t }));
         };
 
         // 1. Try preferred gardener first (must be in zone and free)
@@ -636,7 +677,12 @@ exports.getBookingDetail = async (req, res) => {
     }
     // The visit OTP is the customer's to share on arrival — the gardener must
     // never receive it from the API.
-    if (access === 'gardener') delete data.otp;
+    if (access === 'gardener') {
+      delete data.otp;
+      // Decision 5: the customer's number is visible to the gardener only while
+      // the visit is live (accepted → in progress), hidden again once closed.
+      if (data.customer && !GARDENER_CONTACT_STATUSES.includes(data.status)) data.customer.phone = null;
+    }
     res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -1098,7 +1144,13 @@ exports.getGardenerJobs = async (req, res) => {
       order: [['scheduled_date', 'ASC'], ['scheduled_time', 'ASC']]
     });
 
-    res.json({ success: true, data: bookings });
+    // Decision 5: customer phone only while the visit is live.
+    const data = bookings.map((b) => {
+      const row = b.toJSON();
+      if (row.customer && !GARDENER_CONTACT_STATUSES.includes(row.status)) row.customer.phone = null;
+      return row;
+    });
+    res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
