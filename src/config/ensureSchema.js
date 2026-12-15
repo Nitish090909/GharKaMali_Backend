@@ -141,6 +141,11 @@ const STATEMENTS = [
   "ALTER TABLE bookings ADD COLUMN dispatch_state ENUM('queued','offering','assigned','manual','unassigned') NULL",
   'ALTER TABLE bookings ADD COLUMN dispatch_started_at DATETIME NULL',
   'ALTER TABLE bookings ADD COLUMN dispatch_alerted_at DATETIME NULL',
+  // Visit report spec: feedback reason tags + compost/fertilizer history fields.
+  'ALTER TABLE bookings ADD COLUMN rating_tags JSON NULL',
+  'ALTER TABLE visit_materials ADD COLUMN material_type VARCHAR(30) NULL',
+  'ALTER TABLE visit_materials ADD COLUMN next_due_date DATE NULL',
+
   // 'dispatched' logs every dispatch-engine lifecycle event (details in meta).
   "ALTER TABLE booking_logs MODIFY COLUMN event_type ENUM('created','assigned','en_route','arrived','otp_sent','otp_accepted','in_progress','completed','cancelled','failed','reassigned','rescheduled','dispatched') NOT NULL",
 ];

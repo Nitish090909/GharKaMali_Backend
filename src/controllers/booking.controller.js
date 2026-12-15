@@ -860,6 +860,18 @@ exports.updateBookingStatus = async (req, res) => {
         }
       }
 
+      // Optional checklist gate (visit report spec §14): OFF by default so
+      // current app builds keep completing visits; enable via SystemSetting
+      // 'visit_checklist_required' = '1' once the checklist UI has rolled out.
+      const checklistSetting = await SystemSetting.findOne({ where: { key: 'visit_checklist_required' } });
+      if (checklistSetting?.value === '1') {
+        const { VisitChecklistResponse } = require('../models');
+        const hasChecklist = await VisitChecklistResponse.count({ where: { booking_id: booking.id } });
+        if (!hasChecklist) {
+          return res.status(400).json({ success: false, message: 'Complete the visit checklist before finishing the visit' });
+        }
+      }
+
       updates.completed_at = new Date();
 
       // Geo-verified check-out position.
@@ -941,6 +953,19 @@ exports.updateBookingStatus = async (req, res) => {
     if (status === 'completed') {
       require('../services/gardenerEarnings.service').accrueForCompletedBooking(booking.id)
         .catch(e => console.error('[earnings] completion accrual failed:', e.message));
+
+      // Lock the visit checklist — the report becomes the customer's proof of
+      // service; further edits need an admin reopen (visit report spec §14).
+      require('../models').VisitChecklistResponse
+        .update({ locked: true }, { where: { booking_id: booking.id } })
+        .catch(e => console.error('[visit] checklist lock failed:', e.message));
+
+      // Tell the customer their report is ready (spec §13 notifications).
+      require('../services/notification.service').notifyUser(booking.customer_id, {
+        title: '📋 Visit Report Ready',
+        body: `Your visit report for ${booking.booking_number} is ready — photos, work done and plant health inside.`,
+        type: 'info', data: { booking_id: booking.id, report: true }
+      }).catch(() => {});
     }
 
     res.json({ success: true, message: 'Status updated', data: booking });
@@ -952,13 +977,27 @@ exports.updateBookingStatus = async (req, res) => {
 // Rate booking
 exports.rateBooking = async (req, res) => {
   try {
-    const { booking_id, rating, review } = req.body;
+    const { booking_id, rating, review, tags } = req.body;
     const booking = await Booking.findByPk(booking_id);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
     if (booking.customer_id !== req.user.id) return res.status(403).json({ success: false, message: 'Not your booking' });
     if (booking.status !== 'completed') return res.status(400).json({ success: false, message: 'Can only rate completed bookings' });
 
-    await booking.update({ rating, review, rated_at: new Date() });
+    // Optional reason tags (visit report spec §12).
+    const VALID_TAGS = ['quality', 'punctuality', 'behaviour', 'cleanliness', 'work_not_completed', 'other'];
+    const ratingTags = Array.isArray(tags)
+      ? [...new Set(tags.map(t => String(t).toLowerCase()).filter(t => VALID_TAGS.includes(t)))] : null;
+
+    await booking.update({ rating, review, rating_tags: ratingTags?.length ? ratingTags : null, rated_at: new Date() });
+
+    // Low rating → follow-up task for ops (spec §12). Threshold: 3 and below.
+    if (rating <= 3) {
+      require('../services/notification.service').notifyAdmins({
+        title: '⚠️ Low Visit Rating — Follow Up',
+        body: `Booking ${booking.booking_number} rated ${rating}★${ratingTags?.length ? ` (${ratingTags.join(', ')})` : ''}. Contact the customer.`,
+        type: 'warning', data: { booking_id: booking.id }
+      }).catch(() => {});
+    }
 
     // Update gardener rating
     if (booking.gardener_id) {

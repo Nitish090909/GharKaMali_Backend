@@ -15,6 +15,8 @@ const bannerCtrl = require('../controllers/banner.controller');
 const engagementCtrl = require('../controllers/gardenerEngagement.controller');
 const dispatchCtrl = require('../controllers/dispatch.controller');
 const payoutCtrl = require('../controllers/gardenerPayout.controller');
+const visitReportCtrl = require('../controllers/visitReport.controller');
+const assetCtrl = require('../controllers/asset.controller');
 const fieldCtrl = require('../controllers/field.controller');
 const { dateRangeWhere } = require('../utils/dateRange');
 
@@ -2034,6 +2036,34 @@ router.post('/admin/payouts/gardeners/:id/adjustment', authenticate, authorize('
 router.get('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.listReferrals);
 router.post('/admin/gardener-referrals', authenticate, authorize('admin'), payoutCtrl.createReferral);
 router.delete('/admin/gardener-referrals/:id', authenticate, authorize('admin'), payoutCtrl.cancelReferral);
+
+// ─── VISIT REPORT (checklist responses, full report, customer requests) ──────
+router.put('/gardener/visits/:bookingId/checklist', authenticate, authorize('gardener'), visitReportCtrl.saveChecklist);
+router.post('/gardener/visits/:bookingId/requests', authenticate, authorize('gardener'), visitReportCtrl.createRequest);
+router.get('/visits/:bookingId/report', authenticate, visitReportCtrl.getReport);
+router.post('/customer-requests', authenticate, authorize('customer'), visitReportCtrl.createRequest);
+router.get('/customer-requests', authenticate, authorize('customer'), visitReportCtrl.myRequests);
+router.post('/customer-requests/:id/respond', authenticate, authorize('customer'), visitReportCtrl.respondToQuote);
+router.get('/admin/visits', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminVisits);
+router.post('/admin/visits/:bookingId/reopen-checklist', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.reopenChecklist);
+router.get('/admin/customer-requests', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminListRequests);
+router.patch('/admin/customer-requests/:id', authenticate, authorize('admin', 'supervisor'), visitReportCtrl.adminUpdateRequest);
+
+// ─── TOOLS & ASSETS (supervisor-managed; gardener sees "My Tools") ───────────
+router.get('/gardener/assets', authenticate, authorize('gardener'), assetCtrl.myAssets);
+router.post('/gardener/assets/request', authenticate, authorize('gardener'), assetCtrl.requestTool);
+router.post('/gardener/assets/:allocationId/acknowledge', authenticate, authorize('gardener'), assetCtrl.acknowledge);
+router.post('/gardener/assets/:allocationId/report', authenticate, authorize('gardener'), assetCtrl.reportIssue);
+router.get('/admin/assets/dashboard', authenticate, authorize('admin', 'supervisor'), assetCtrl.dashboard);
+router.get('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.list);
+router.post('/admin/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.create);
+router.get('/admin/assets/:id/history', authenticate, authorize('admin', 'supervisor'), assetCtrl.history);
+router.patch('/admin/assets/:id', authenticate, authorize('admin', 'supervisor'), assetCtrl.update);
+router.post('/admin/assets/:id/allocate', authenticate, authorize('admin', 'supervisor'), assetCtrl.allocate);
+router.post('/admin/assets/:id/return', authenticate, authorize('admin', 'supervisor'), assetCtrl.returnAsset);
+router.post('/admin/assets/:id/transfer', authenticate, authorize('admin', 'supervisor'), assetCtrl.transfer);
+router.post('/admin/assets/:id/maintenance', authenticate, authorize('admin', 'supervisor'), assetCtrl.recordMaintenance);
+router.get('/admin/gardeners/:id/assets', authenticate, authorize('admin', 'supervisor'), assetCtrl.gardenerAssets);
 
 // ─── WAVE DISPATCH (job offers in ranked waves; first accept wins) ───────────
 router.get('/gardener/offers', authenticate, authorize('gardener'), dispatchCtrl.myOffers);

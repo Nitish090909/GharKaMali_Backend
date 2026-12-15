@@ -198,12 +198,16 @@ exports.addMaterials = async (req, res) => {
       }
     }
 
+    const MATERIAL_TYPES = ['compost', 'vermicompost', 'manure', 'fertilizer', 'pest_control', 'other'];
     const rows = await VisitMaterial.bulkCreate(items.map(it => ({
       booking_id: booking.id,
       gardener_id: req.user.id,
       item: it.item.trim().slice(0, 100),
       quantity: it.quantity != null ? String(it.quantity).slice(0, 50) : null,
-      unit: it.unit != null ? String(it.unit).slice(0, 20) : null
+      unit: it.unit != null ? String(it.unit).slice(0, 20) : null,
+      // Visit report spec §5: compost/fertilizer service history
+      material_type: MATERIAL_TYPES.includes(it.material_type) ? it.material_type : null,
+      next_due_date: it.next_due_date || null
     })));
     res.json({ success: true, message: 'Materials recorded', data: rows });
   } catch (err) {

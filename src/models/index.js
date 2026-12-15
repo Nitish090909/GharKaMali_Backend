@@ -105,6 +105,114 @@ const GardenerFeeLedger = sequelize.define('GardenerFeeLedger', {
   recorded_by_name: { type: DataTypes.STRING(100) }
 }, { tableName: 'gardener_fee_ledger', underscored: true });
 
+// ─── VISIT CHECKLIST RESPONSE (Visit Report spec §3/§9) ───────────────────────
+// One row per visit: the gardener's structured answers against the service
+// type's ChecklistTemplate. Locked at visit completion; admin can unlock.
+const VisitChecklistResponse = sequelize.define('VisitChecklistResponse', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false, unique: true, references: { model: 'bookings', key: 'id' } },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  // [{ key, label, status: 'done'|'not_required'|'no', note? }]
+  items: { type: DataTypes.JSON, allowNull: false, defaultValue: [] },
+  next_action: { type: DataTypes.STRING(255) },          // recommended next visit/action
+  next_action_date: { type: DataTypes.DATEONLY },
+  submitted_at: { type: DataTypes.DATE },
+  locked: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false }
+}, { tableName: 'visit_checklist_responses', underscored: true });
+
+// ─── CUSTOMER REQUEST (Visit Report spec §6: add-ons with status workflow) ────
+const CustomerRequest = sequelize.define('CustomerRequest', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  customer_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  booking_id: { type: DataTypes.INTEGER, references: { model: 'bookings', key: 'id' } },  // visit it was raised on, if any
+  category: {
+    type: DataTypes.ENUM('flowers', 'pots_planters', 'plant_stands', 'new_plants', 'soil_compost',
+      'repotting', 'pest_control', 'garden_lawn_work', 'balcony_terrace_setup', 'other'),
+    allowNull: false
+  },
+  details: { type: DataTypes.TEXT },
+  status: {
+    type: DataTypes.ENUM('requested', 'acknowledged', 'quoted', 'approved', 'completed', 'rejected'),
+    allowNull: false, defaultValue: 'requested'
+  },
+  quote_amount_paise: { type: DataTypes.INTEGER },
+  created_role: { type: DataTypes.STRING(20), defaultValue: 'customer' },  // customer | gardener
+  created_by: { type: DataTypes.INTEGER },
+  handled_by: { type: DataTypes.INTEGER },
+  admin_notes: { type: DataTypes.TEXT },
+  status_history: { type: DataTypes.JSON, defaultValue: [] }  // [{status, at, by}]
+}, { tableName: 'customer_requests', underscored: true });
+
+// ─── TOOLS & ASSETS (Visit Report spec §20) ───────────────────────────────────
+// Company-owned tools, machines and uniforms issued to gardeners, with full
+// allocation / return / transfer / maintenance history and an audit trail.
+const Asset = sequelize.define('Asset', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  asset_code: { type: DataTypes.STRING(30), allowNull: false, unique: true },  // GKM-TOOL-0001
+  name: { type: DataTypes.STRING(100), allowNull: false },
+  category: { type: DataTypes.STRING(60), allowNull: false },                  // khurpi, pruner, uniform, …
+  is_consumable: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  status: {
+    type: DataTypes.ENUM('available', 'allocated', 'maintenance', 'damaged', 'lost', 'retired'),
+    allowNull: false, defaultValue: 'available'
+  },
+  condition: { type: DataTypes.STRING(20), defaultValue: 'new' },              // new | good | fair | damaged
+  purchase_cost_paise: { type: DataTypes.INTEGER },
+  purchase_date: { type: DataTypes.DATEONLY },
+  photo_url: { type: DataTypes.STRING(500) },
+  last_service_date: { type: DataTypes.DATEONLY },
+  next_service_due: { type: DataTypes.DATEONLY },
+  notes: { type: DataTypes.TEXT }
+}, { tableName: 'assets', underscored: true });
+
+const AssetAllocation = sequelize.define('AssetAllocation', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  asset_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'assets', key: 'id' } },
+  gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
+  quantity: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },    // >1 only for consumables
+  status: {
+    type: DataTypes.ENUM('issued', 'returned', 'transferred', 'lost', 'replaced'),
+    allowNull: false, defaultValue: 'issued'
+  },
+  issued_by: { type: DataTypes.INTEGER },
+  issued_at: { type: DataTypes.DATE },
+  condition_at_issue: { type: DataTypes.STRING(20) },
+  issue_photo_url: { type: DataTypes.STRING(500) },
+  expected_return_date: { type: DataTypes.DATEONLY },
+  acknowledged_at: { type: DataTypes.DATE },                                   // gardener accepted receipt
+  returned_at: { type: DataTypes.DATE },
+  received_by: { type: DataTypes.INTEGER },
+  condition_at_return: { type: DataTypes.STRING(20) },                         // good | damaged | broken | missing
+  return_photo_url: { type: DataTypes.STRING(500) },
+  notes: { type: DataTypes.TEXT }
+}, { tableName: 'asset_allocations', underscored: true });
+
+const AssetEvent = sequelize.define('AssetEvent', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  asset_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'assets', key: 'id' } },
+  allocation_id: { type: DataTypes.INTEGER },
+  event: {
+    type: DataTypes.ENUM('created', 'updated', 'issued', 'acknowledged', 'returned', 'transferred',
+      'damage_reported', 'lost_reported', 'maintenance', 'status_change'),
+    allowNull: false
+  },
+  actor_id: { type: DataTypes.INTEGER },
+  actor_role: { type: DataTypes.STRING(20) },
+  note: { type: DataTypes.TEXT },
+  details: { type: DataTypes.JSON }
+}, { tableName: 'asset_events', underscored: true, updatedAt: false });
+
+const AssetMaintenance = sequelize.define('AssetMaintenance', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  asset_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'assets', key: 'id' } },
+  service_date: { type: DataTypes.DATEONLY, allowNull: false },
+  next_due_date: { type: DataTypes.DATEONLY },
+  cost_paise: { type: DataTypes.INTEGER },
+  vendor: { type: DataTypes.STRING(100) },
+  notes: { type: DataTypes.TEXT },
+  recorded_by: { type: DataTypes.INTEGER }
+}, { tableName: 'asset_maintenance', underscored: true });
+
 // ─── GARDENER EARNINGS LEDGER (Policy v1.1 pay models) ───────────────────────
 // One row per earning/deduction event, accrued as work happens and rolled into
 // a monthly GardenerStatement on the policy's statement day. amount_paise is
@@ -337,6 +445,7 @@ const Booking = sequelize.define('Booking', {
   cancellation_reason: { type: DataTypes.TEXT },
   rating: { type: DataTypes.INTEGER },
   review: { type: DataTypes.TEXT },
+  rating_tags: { type: DataTypes.JSON },                 // feedback reason tags (visit report spec §12)
   rated_at: { type: DataTypes.DATE },
   // Total customer-requested time-extension on this visit (sum across all addons)
   extra_time_minutes: { type: DataTypes.INTEGER, defaultValue: 0 },
@@ -1320,7 +1429,10 @@ const VisitMaterial = sequelize.define('VisitMaterial', {
   gardener_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'users', key: 'id' } },
   item: { type: DataTypes.STRING(100), allowNull: false },
   quantity: { type: DataTypes.STRING(50) },
-  unit: { type: DataTypes.STRING(20) }
+  unit: { type: DataTypes.STRING(20) },
+  // Visit report spec §5: compost/fertilizer service history
+  material_type: { type: DataTypes.STRING(30) },        // compost | vermicompost | manure | fertilizer | pest_control | other
+  next_due_date: { type: DataTypes.DATEONLY }           // next recommended application
 }, { tableName: 'visit_materials', underscored: true });
 
 // ─── ATTENDANCE ───────────────────────────────────────────────────────────────
@@ -1421,6 +1533,17 @@ GardenerStatement.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' })
 GardenerStatement.hasMany(GardenerEarning, { foreignKey: 'statement_id', as: 'entries' });
 GardenerReferral.belongsTo(User, { foreignKey: 'referrer_id', as: 'referrer' });
 GardenerReferral.belongsTo(User, { foreignKey: 'referred_id', as: 'referred' });
+VisitChecklistResponse.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
+Booking.hasOne(VisitChecklistResponse, { foreignKey: 'booking_id', as: 'checklistResponse' });
+CustomerRequest.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
+CustomerRequest.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
+Booking.hasMany(CustomerRequest, { foreignKey: 'booking_id', as: 'customerRequests' });
+Asset.hasMany(AssetAllocation, { foreignKey: 'asset_id', as: 'allocations' });
+AssetAllocation.belongsTo(Asset, { foreignKey: 'asset_id', as: 'asset' });
+AssetAllocation.belongsTo(User, { foreignKey: 'gardener_id', as: 'gardener' });
+Asset.hasMany(AssetEvent, { foreignKey: 'asset_id', as: 'events' });
+AssetEvent.belongsTo(User, { foreignKey: 'actor_id', as: 'actor' });
+Asset.hasMany(AssetMaintenance, { foreignKey: 'asset_id', as: 'maintenance' });
 
 Subscription.belongsTo(User, { foreignKey: 'customer_id', as: 'customer' });
 Subscription.belongsTo(ServicePlan, { foreignKey: 'plan_id', as: 'plan' });
@@ -1570,6 +1693,12 @@ ManualInvoice.belongsTo(Subscription, { foreignKey: 'subscription_id', as: 'subs
 
 module.exports = {
   DispatchOffer,
+  VisitChecklistResponse,
+  CustomerRequest,
+  Asset,
+  AssetAllocation,
+  AssetEvent,
+  AssetMaintenance,
   GardenerEarning,
   GardenerStatement,
   GardenerReferral,
