@@ -96,8 +96,12 @@ exports.renewNow = async (req, res) => {
 // ── Admin ────────────────────────────────────────────────────────────────────
 exports.adminList = async (req, res) => {
   try {
+    const STATUSES = ['scheduled', 'charging', 'failed', 'paid', 'expired', 'cancelled'];
     const where = {};
-    if (req.query.status) where.status = req.query.status;
+    if (req.query.status) {
+      if (!STATUSES.includes(req.query.status)) return fail(res, 400, `status must be one of: ${STATUSES.join(', ')}`);
+      where.status = req.query.status;
+    }
     const rows = await SubscriptionRenewal.findAll({
       where,
       include: [{ model: User, as: 'customer', attributes: ['id', 'name', 'phone'] }],

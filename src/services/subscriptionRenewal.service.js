@@ -291,21 +291,47 @@ async function expireOverdue(today = todayIST()) {
   return { expired: rows.length };
 }
 
+// Paid late in the grace period: re-plan from tomorrow so no visit is in the
+// past, with the same availability adjustment as a normal renewal.
+async function replanFromTomorrow(row) {
+  const sub = await Subscription.findByPk(row.subscription_id);
+  const snap = row.quote || {};
+  const weekdays = snap.weekdays || sub?.preferred_weekdays;
+  const minDate = tomorrowIST();
+  let dates = monthly.generateVisitDates({ visits: snap.visits, weekdays, start_date: minDate }).dates;
+  const unavailable = [];
+  try {
+    const check = await require('./availability.service').checkSchedule({
+      location: { geofence_id: sub.geofence_id || sub.zone_id, lat: sub.service_latitude, lng: sub.service_longitude },
+      dates,
+    });
+    const used = new Set(dates);
+    dates = dates.map((d) => {
+      const r = check.dates.find((x) => x.date === d);
+      if (!r || r.available) return d;
+      const alt = (r.alternatives || []).find((a) => !used.has(a) && a >= minDate);
+      if (alt) { used.add(alt); return alt; }
+      unavailable.push(d);
+      return d;
+    }).sort();
+  } catch (e) { console.error('[renewal] late re-plan availability check failed:', e.message); }
+  return { dates, unavailable };
+}
+
 // ── Fulfilment ───────────────────────────────────────────────────────────────
 async function fulfillRenewal(renewalId, paymentId, method) {
+  const pre = await SubscriptionRenewal.findByPk(renewalId);
+  if (!pre || pre.status === 'paid') return false;
+  const minDate = tomorrowIST();
+  const replan = (pre.visit_dates || []).some((d) => d < minDate) ? await replanFromTomorrow(pre) : null;
+
   const outcome = await sequelize.transaction(async (t) => {
     const row = await SubscriptionRenewal.findByPk(renewalId, { transaction: t, lock: t.LOCK.UPDATE });
     if (!row || row.status === 'paid') return null;
     const sub = await Subscription.findByPk(row.subscription_id, { transaction: t, lock: t.LOCK.UPDATE });
     if (!sub) return null;
 
-    // Paid late in the grace period: re-plan from tomorrow so no visit is in the past.
-    let dates = Array.isArray(row.visit_dates) ? row.visit_dates : [];
-    const minDate = tomorrowIST();
-    if (dates.some((d) => d < minDate)) {
-      const snap = row.quote || {};
-      dates = monthly.generateVisitDates({ visits: snap.visits, weekdays: snap.weekdays || sub.preferred_weekdays, start_date: minDate }).dates;
-    }
+    const dates = replan ? replan.dates : (Array.isArray(row.visit_dates) ? row.visit_dates : []);
     const lastDate = dates[dates.length - 1];
     const periodEnd = lastDate > ymd(row.period_end) ? lastDate : ymd(row.period_end);
 
@@ -326,10 +352,18 @@ async function fulfillRenewal(renewalId, paymentId, method) {
     await row.update({
       status: 'paid', paid_at: new Date(), method, payment_id: paymentId || row.payment_id,
       visit_dates: dates, period_end: periodEnd, last_error: null,
+      ...(replan ? { unavailable_dates: replan.unavailable.length ? replan.unavailable : null } : {}),
     }, { transaction: t });
     return { row, sub, dates };
   });
   if (!outcome) return false;
+  if (replan?.unavailable.length) {
+    notifyOps({
+      title: '⚠️ Renewal visit with no gardener capacity',
+      body: `Subscription #${outcome.sub.id} (paid late): no gardener free on ${replan.unavailable.join(', ')} (or nearby). Visit kept — please arrange cover.`,
+      type: 'warning', data: { subscription_id: outcome.sub.id, renewal_id: outcome.row.id },
+    });
+  }
 
   try { await monthly.scheduleSubscriptionVisits(outcome.sub.id); }
   catch (e) { console.error('[renewal] visit scheduling failed:', e.message); }

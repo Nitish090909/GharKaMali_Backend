@@ -85,7 +85,7 @@ const onDuty = (g, weekday) => (g.model === 'DAY_BASED' ? g.days.includes(weekda
 // Evaluate many dates in one pass. Returns Map(date → result).
 async function evaluate(location, dates, cfg) {
   cfg = cfg || await getPolicy();
-  const cap = Number(cfg.dispatch.daily_visit_capacity) || 6;
+  const cap = Math.max(1, Math.floor(Number(cfg.dispatch.daily_visit_capacity) || 6));
   const uniq = [...new Set(dates)].sort();
   const out = new Map();
   if (!uniq.length) return out;
