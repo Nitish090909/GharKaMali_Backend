@@ -349,6 +349,8 @@ async function gardenerOverview(gardenerId) {
   return {
     average: avg, count, window_days: windowDays,
     min_ratings: cfg.rating.min_ratings, warn_threshold: cfg.rating.warn_threshold, low_threshold: cfg.rating.low_threshold,
+    deduct_mid_pct: cfg.rating.deduct_mid_pct, deduct_low_pct: cfg.rating.deduct_low_pct,
+    warning_valid_days: WARNING_VALID_DAYS,
     appeal_days: days,
     warning: warning ? {
       period: warning.period, rating_avg: warning.rating_avg, band: warning.band,
