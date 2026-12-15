@@ -126,6 +126,22 @@ const DEFAULT_POLICY = {
     min_gap_months: 3,
     notice_days: 15,
   },
+  // Onboarding gate, T&C e-signature, grievances (gardenerOnboarding.service).
+  onboarding: {
+    // Rollout defaults: e-sign stays OFF (tick-only acceptance, which the
+    // current gardener app supports) until the new app is in the stores.
+    tnc_esign_required: 0,            // 1 = acceptance needs scroll-to-end + 4 boxes + OTP (Pack part B)
+    legacy_dispatch: 1,               // 1 = gardeners with no status yet get offers only once they accept the current T&C; 0 = ACTIVE only
+    // Until this IST date (inclusive), ACTIVE and legacy gardeners keep
+    // getting offers without having accepted the current T&C; the app keeps
+    // prompting them. Set a past date to enforce immediately.
+    tnc_grace_until: '2027-01-31',
+    // 1 = /auth/gardener-register requires the phone OTP and the home pin.
+    // 0 = both optional at sign-up (current app); they show on the checklist.
+    strict_registration: 0,
+    grievance_ack_hours: 48,          // Terms §19
+    grievance_resolve_days: 15,
+  },
 };
 
 // Fields that must be STRICTLY positive (spec 12h: reject zero timeout etc.).
@@ -173,6 +189,7 @@ function validate(cfg, base = DEFAULT_POLICY, path = []) {
     } else if (typeof def === 'string') {
       if (typeof v !== 'string' || !v.trim()) { errors.push(`${p} must be a non-empty string`); continue; }
       if (/^\d{2}:\d{2}$/.test(def) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) errors.push(`${p} must be HH:MM`);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(def) && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v)))) errors.push(`${p} must be YYYY-MM-DD`);
     }
   }
   if (path.length === 0) {

@@ -30,8 +30,11 @@ const LEAD_TYPES = [
 
 const ESCALATION_TYPES = [
   'customer_unavailable', 'access_problem', 'plant_emergency', 'accident_damage',
-  'material_required', 'customer_complaint', 'need_assistance'
+  'material_required', 'customer_complaint', 'need_assistance',
+  // Safety (Onboarding Pack Terms §14): the gardener may leave and report at once.
+  'unsafe_situation', 'harassment', 'customer_misbehaviour'
 ];
+const SAFETY_ESCALATIONS = ['unsafe_situation', 'harassment', 'customer_misbehaviour'];
 
 // The garden visit checklist (Visit Report spec §3), seeded on first read;
 // admin can edit per service type via /admin/checklist-templates.
@@ -554,9 +557,10 @@ exports.createEscalation = async (req, res) => {
     });
 
     // Alert supervisor + admins immediately (in-app + push where tokens exist).
-    const title = '⚠️ Escalation';
-    const body = `⚠️ Escalation: ${type} — ${req.user.name}${booking ? `, booking #${booking.booking_number || booking.id}` : ''}`;
-    const data = { escalation_id: escalation.id, gardener_id: req.user.id, type, booking_id: booking ? booking.id : '' };
+    const safety = SAFETY_ESCALATIONS.includes(type);
+    const title = safety ? '🚨 Gardener safety report' : '⚠️ Escalation';
+    const body = `${safety ? '🚨 Safety' : '⚠️ Escalation'}: ${type.replace(/_/g, ' ')} — ${req.user.name}${booking ? `, booking #${booking.booking_number || booking.id}` : ''}${safety && note ? ` — "${String(note).slice(0, 120)}"` : ''}`;
+    const data = { escalation_id: escalation.id, gardener_id: req.user.id, type, booking_id: booking ? booking.id : '', urgent: safety ? '1' : '' };
     await notificationService.notifyAdmins({ title, body, type: 'escalation', data });
     const supervisor = await getSupervisorOf(req.user.id);
     if (supervisor) {

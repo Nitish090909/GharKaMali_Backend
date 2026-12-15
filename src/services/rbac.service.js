@@ -56,15 +56,15 @@ const MODULES = [
   // dispatch are operations actions — split out of Bookings so Sales can
   // create/edit bookings without touching them.
   { key: 'dispatch',        label: 'Dispatch, Status & Reassignment', prefixes: ['dispatch'] },
-  { key: 'operations',      label: 'Field Ops (visits, assets, requests)', prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'assets', 'customer-requests', 'field-leads', 'ops-tasks'] },
+  { key: 'operations',      label: 'Field Ops (visits, assets, requests)', prefixes: ['visits', 'operations-status', 'checklist-templates', 'escalations', 'assets', 'customer-requests', 'field-leads', 'ops-tasks', 'gardener-grievances', 'gardener-sos'] },
   { key: 'field_attendance', label: 'Gardener Attendance & Leaves', prefixes: ['attendance', 'leaves'] },
   { key: 'subscriptions',   label: 'Subscriptions',                 prefixes: ['subscriptions', 'manual-plans', 'renewals'] },
   { key: 'customers',       label: 'Customers & Plant History',     prefixes: ['customers', 'plants'] },
-  { key: 'staff',           label: 'Gardeners & Supervisors',       prefixes: ['gardeners', 'supervisors', 'rating-appeals', 'rating-warnings', 'gardener-misconduct'] },
+  { key: 'staff',           label: 'Gardeners & Supervisors',       prefixes: ['gardeners', 'supervisors', 'rating-appeals', 'rating-warnings', 'gardener-misconduct', 'gardener-onboarding', 'gardener-terms', 'gardener-exits'] },
   // No routes: decides whether bank account/IFSC, ID-proof number/image and
   // salary are shown unmasked in gardener records (payroll:view also unmasks bank + salary).
   { key: 'staff_sensitive', label: 'Gardener bank, ID & salary details', prefixes: [] },
-  { key: 'payroll',         label: 'Payroll (policy, payouts, referrals, model switches)', prefixes: ['gardener-policy', 'payouts', 'gardener-referrals', 'model-switches'] },
+  { key: 'payroll',         label: 'Payroll (policy, payouts, referrals, model switches)', prefixes: ['gardener-policy', 'payouts', 'gardener-referrals', 'model-switches', 'gardener-fee-refunds'] },
   { key: 'payouts',         label: 'Tips, Rewards & Withdrawals',   prefixes: ['withdrawals', 'rewards', 'tips'] },
   { key: 'payments',        label: 'Payments & Transactions',       prefixes: ['payments'] },
   { key: 'invoices',        label: 'Invoices',                      prefixes: ['manual-invoice', 'manual-invoices'] },

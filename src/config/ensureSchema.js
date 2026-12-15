@@ -158,6 +158,22 @@ const STATEMENTS = [
   'ALTER TABLE subscriptions ADD COLUMN weekend_surcharge DECIMAL(10,2) NOT NULL DEFAULT 0',
   'ALTER TABLE subscriptions ADD COLUMN plan_snapshot JSON NULL',
 
+  // Gardener onboarding (policy 12a/12h, Onboarding Pack part B): language,
+  // UPI, OTP-verified phone, duplicate-identity review, activation time; and
+  // the T&C e-signature evidence on the consent log. (phone_otps,
+  // gardener_tnc_documents, gardener_kit_issues, gardener_fee_refunds,
+  // gardener_exits, gardener_grievances, gardener_sos_alerts and
+  // gardener_status_events are new tables created by sync().)
+  'ALTER TABLE gardener_profiles ADD COLUMN preferred_language VARCHAR(5) NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN upi_id VARCHAR(100) NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN phone_verified_at DATETIME NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN identity_review JSON NULL',
+  'ALTER TABLE gardener_profiles ADD COLUMN activated_at DATETIME NULL',
+  'ALTER TABLE gardener_consents ADD COLUMN otp_verified_at DATETIME NULL',
+  'ALTER TABLE gardener_consents ADD COLUMN scrolled_to_end TINYINT(1) NULL',
+  'ALTER TABLE gardener_consents ADD COLUMN copy_sent_at DATETIME NULL',
+  'ALTER TABLE gardener_consents ADD COLUMN copy_channel VARCHAR(20) NULL',
+
   // Wave dispatch engine (dispatch_offers table itself is created by sync()).
   "ALTER TABLE bookings ADD COLUMN dispatch_state ENUM('queued','offering','assigned','manual','unassigned') NULL",
   'ALTER TABLE bookings ADD COLUMN dispatch_started_at DATETIME NULL',

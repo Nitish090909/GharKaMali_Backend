@@ -235,6 +235,7 @@ router.post('/auth/verify-otp',     validate(V.auth.verifyOtp),     authCtrl.ver
 router.post('/auth/admin-login',    validate(V.auth.adminLogin),    authCtrl.adminLogin);
 // (Invite links: GET /auth/invite/:token, POST /auth/accept-invite — routes/security.routes.js)
 router.post('/auth/gardener-login', validate(V.auth.gardenerLogin), authCtrl.gardenerLogin);
+router.post('/auth/gardener-register/send-otp', authCtrl.gardenerRegisterOtp);
 router.post('/auth/gardener-register',
   uploadIdProof.fields([{ name: 'profile_image', maxCount: 1 }, { name: 'id_proof', maxCount: 1 }]),
   validate(V.auth.gardenerRegister),
@@ -2193,6 +2194,52 @@ router.patch('/admin/gardeners/:id/engagement', authenticate, authorize('admin')
 router.get('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.getFeeLedger);
 router.post('/admin/gardeners/:id/fee', authenticate, authorize('admin'), engagementCtrl.recordFee);
 
+// ─── GARDENER ONBOARDING, T&C, KIT, EXIT, SOS, GRIEVANCES (policy §3/§6/§11/§12a) ──
+const onboardingCtrl = require('../controllers/gardenerOnboarding.controller');
+const G = [authenticate, authorize('gardener')];
+router.get('/gardener/onboarding', ...G, onboardingCtrl.myChecklist);
+router.put('/gardener/onboarding/home', ...G, onboardingCtrl.setHome);
+router.put('/gardener/onboarding/language', ...G, onboardingCtrl.setLanguage);
+router.get('/gardener/onboarding/terms', ...G, onboardingCtrl.myTerms);
+router.post('/gardener/onboarding/terms/otp', ...G, onboardingCtrl.sendTermsOtp);
+router.post('/gardener/onboarding/kit/acknowledge', ...G, onboardingCtrl.acknowledgeKit);
+router.post('/gardener/onboarding/fee-refund', ...G, onboardingCtrl.requestRefund);
+router.get('/gardener/exit', ...G, onboardingCtrl.myExit);
+router.post('/gardener/exit', ...G, onboardingCtrl.resign);
+router.post('/gardener/exit/:id/cancel', ...G, onboardingCtrl.withdrawResignation);
+router.post('/gardener/sos', ...G, onboardingCtrl.sos);
+router.get('/gardener/support', ...G, onboardingCtrl.support);
+router.get('/gardener/grievances', ...G, onboardingCtrl.myGrievances);
+router.post('/gardener/grievances', ...G, onboardingCtrl.createGrievance);
+router.get('/gardener/grievances/:id', ...G, onboardingCtrl.getMyGrievance);
+router.post('/gardener/grievances/:id/reply', ...G, onboardingCtrl.replyGrievance);
+router.post('/gardener/grievances/:id/escalate', ...G, onboardingCtrl.escalateGrievance);
+router.get('/public/gardener-terms', onboardingCtrl.publicTerms);
+router.get('/public/gardener-terms/view', onboardingCtrl.publicTermsPage);
+router.get('/admin/gardeners/:id/onboarding', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.adminChecklist);
+router.post('/admin/gardeners/:id/identity-review', authenticate, authorize('admin'), onboardingCtrl.reviewIdentity);
+router.post('/admin/gardeners/:id/kit', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.recordKit);
+router.post('/admin/gardeners/:id/fee-refunds', authenticate, authorize('admin'), onboardingCtrl.adminRequestRefund);
+router.post('/admin/gardeners/:id/exit', authenticate, authorize('admin'), onboardingCtrl.initiateExit);
+router.get('/admin/gardener-onboarding/settings', authenticate, authorize('admin'), onboardingCtrl.getSettings);
+router.put('/admin/gardener-onboarding/settings', authenticate, authorize('admin'), onboardingCtrl.saveSettings);
+router.get('/admin/gardener-terms', authenticate, authorize('admin'), onboardingCtrl.listTerms);
+router.get('/admin/gardener-terms/:version/:lang', authenticate, authorize('admin'), onboardingCtrl.getTermsDoc);
+router.put('/admin/gardener-terms/:version/:lang', authenticate, authorize('admin'), onboardingCtrl.saveTermsDoc);
+router.post('/admin/gardener-terms/:version/publish', authenticate, authorize('admin'), onboardingCtrl.publishTerms);
+router.get('/admin/gardener-fee-refunds', authenticate, authorize('admin'), onboardingCtrl.listRefunds);
+router.post('/admin/gardener-fee-refunds/:id/decide', authenticate, authorize('admin'), onboardingCtrl.decideRefund);
+router.get('/admin/gardener-exits', authenticate, authorize('admin'), onboardingCtrl.listExits);
+router.patch('/admin/gardener-exits/:id', authenticate, authorize('admin'), onboardingCtrl.updateExit);
+router.post('/admin/gardener-exits/:id/cancel', authenticate, authorize('admin'), onboardingCtrl.cancelExit);
+router.post('/admin/gardener-exits/:id/settle', authenticate, authorize('admin'), onboardingCtrl.settleExit);
+router.get('/admin/gardener-grievances', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.adminGrievances);
+router.get('/admin/gardener-grievances/:id', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.adminGrievance);
+router.patch('/admin/gardener-grievances/:id', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.adminRespondGrievance);
+router.get('/admin/gardener-sos', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.adminSos);
+router.post('/admin/gardener-sos/:id/acknowledge', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.ackSos);
+router.post('/admin/gardener-sos/:id/resolve', authenticate, authorize('admin', 'supervisor'), onboardingCtrl.resolveSos);
+
 // ─── GARDENER EARNINGS & MONTHLY PAYOUTS (policy v1.1 pay models) ────────────
 router.get('/gardener/earnings', authenticate, authorize('gardener'), payoutCtrl.myEarnings);
 router.get('/gardener/statements', authenticate, authorize('gardener'), payoutCtrl.myStatements);
@@ -2363,7 +2410,7 @@ router.get('/gardener/profile', authenticate, authorize('gardener'), async (req,
 router.put('/gardener/profile', authenticate, authorize('gardener'), async (req, res) => {
   try {
     const { GardenerProfile } = require('../models');
-    const { bio, experience_years, bank_account, bank_ifsc, bank_name, id_proof_type, id_proof_number } = req.body;
+    const { bio, experience_years, bank_account, bank_ifsc, bank_name, id_proof_type, id_proof_number, upi_id } = req.body;
     const updates = {};
     if (bio !== undefined) updates.bio = bio;
     if (experience_years !== undefined) updates.experience_years = experience_years;
@@ -2372,7 +2419,16 @@ router.put('/gardener/profile', authenticate, authorize('gardener'), async (req,
     if (bank_name !== undefined) updates.bank_name = bank_name;
     if (id_proof_type !== undefined) updates.id_proof_type = id_proof_type;
     if (id_proof_number !== undefined) updates.id_proof_number = id_proof_number;
+    if (upi_id !== undefined) {
+      const u = upi_id ? String(upi_id).trim() : null;
+      if (u && !/^[\w.\-]{2,256}@[a-zA-Z][\w.\-]{1,64}$/.test(u)) return res.status(400).json({ success: false, message: 'Invalid UPI ID (example: name@okbank)' });
+      updates.upi_id = u;
+    }
     await GardenerProfile.update(updates, { where: { user_id: req.user.id } });
+    // 12h: a duplicate ID / bank / UPI across gardeners is flagged for ops.
+    if (['bank_account', 'id_proof_number', 'upi_id'].some((k) => updates[k] !== undefined)) {
+      try { await require('../services/gardenerOnboarding.service').runIdentityCheck(req.user.id); } catch (e) { console.error('[profile] identity check failed:', e.message); }
+    }
     const profile = await GardenerProfile.findOne({ where: { user_id: req.user.id } });
     res.json({ success: true, message: 'Profile updated', data: profile });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
