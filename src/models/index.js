@@ -69,7 +69,15 @@ const GardenerProfile = sequelize.define('GardenerProfile', {
   tnc_version: { type: DataTypes.STRING(20) },
   tnc_accepted_at: { type: DataTypes.DATE },
   fee_status: { type: DataTypes.ENUM('unpaid', 'partial', 'paid', 'waived'), defaultValue: 'unpaid' },
-  fee_paid_paise: { type: DataTypes.INTEGER, defaultValue: 0 }
+  fee_paid_paise: { type: DataTypes.INTEGER, defaultValue: 0 },
+  // ── Onboarding (policy 12a / 12h, Onboarding Pack) ──
+  preferred_language: { type: DataTypes.STRING(5) },           // en | hi — screens + Terms language
+  upi_id: { type: DataTypes.STRING(100) },
+  phone_verified_at: { type: DataTypes.DATE },                 // OTP-verified at registration
+  // Duplicate ID / bank / UPI across gardeners (12h: block and send to ops):
+  // { status: 'flagged'|'cleared', matches: [{ field, gardener_id }], flagged_at, cleared_by, cleared_at, note }
+  identity_review: { type: DataTypes.JSON },
+  activated_at: { type: DataTypes.DATE }
 }, { tableName: 'gardener_profiles' });
 
 // ─── GARDENER CONSENT LOG (policy 12a.5) ─────────────────────────────────────
@@ -88,7 +96,11 @@ const GardenerConsent = sequelize.define('GardenerConsent', {
   // Onboarding Pack part B: the separately-ticked boxes (terms, conduct,
   // deductions, data consent) and the OTP e-signature reference.
   scopes: { type: DataTypes.JSON },
-  otp_reference: { type: DataTypes.STRING(50) }
+  otp_reference: { type: DataTypes.STRING(50) },
+  otp_verified_at: { type: DataTypes.DATE },
+  scrolled_to_end: { type: DataTypes.BOOLEAN },
+  copy_sent_at: { type: DataTypes.DATE },
+  copy_channel: { type: DataTypes.STRING(20) }                  // whatsapp | in_app
 }, { tableName: 'gardener_consents', underscored: true });
 
 // ─── GARDENER FEE LEDGER (policy §6) ─────────────────────────────────────────
@@ -1938,4 +1950,8 @@ module.exports = {
   Escalation,
   ChecklistTemplate
 };
+
+// Gardener onboarding: phone OTPs, Terms versions, kit issue, fee refunds,
+// exits & settlement, grievances, SOS, status events.
+Object.assign(module.exports, require('./gardenerOnboarding.models')(sequelize, DataTypes, { User }));
 
