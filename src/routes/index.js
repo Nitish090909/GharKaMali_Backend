@@ -1814,13 +1814,14 @@ router.get('/admin/leads/report', authenticate, authorize('admin'), async (req, 
     const { Lead, LeadActivity, sequelize } = require('../models');
     const { Op } = require('sequelize');
     const dateRe = /^\d{4}-\d{2}-\d{2}$/;
-    const today = new Date().toISOString().slice(0, 10);
+    // Days are IST days whatever the server's own timezone is — a UTC server
+    // would otherwise move 00:00–05:30 IST work into the previous day.
+    const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
     const from = dateRe.test(String(req.query.from || '')) ? String(req.query.from) : today;
     const to = dateRe.test(String(req.query.to || '')) ? String(req.query.to) : today;
-    const end = new Date(`${to}T00:00:00`);
-    end.setDate(end.getDate() + 1);
+    const end = new Date(new Date(`${to}T00:00:00+05:30`).getTime() + 86400000);
     const activities = await LeadActivity.findAll({
-      where: { createdAt: { [Op.gte]: new Date(`${from}T00:00:00`), [Op.lt]: end } },
+      where: { createdAt: { [Op.gte]: new Date(`${from}T00:00:00+05:30`), [Op.lt]: end } },
       include: [{ model: Lead, as: 'lead', attributes: ['id', 'name', 'phone', 'city', 'service', 'status', 'assigned_to_name'] }],
       order: [['createdAt', 'ASC']],
       limit: 20000,
@@ -1850,8 +1851,8 @@ router.get('/admin/leads/report', authenticate, authorize('admin'), async (req, 
     // must still be credited: a lead whose CURRENT status is booked/completed,
     // set in-range but before the log started, counts for whoever set it
     // (status_updated_by_name) — as one worked lead and one outcome.
-    const LOG_START = new Date('2026-12-10T00:00:00');
-    const rangeStart = new Date(`${from}T00:00:00`);
+    const LOG_START = new Date('2026-12-10T00:00:00+05:30');
+    const rangeStart = new Date(`${from}T00:00:00+05:30`);
     if (rangeStart < LOG_START) {
       const cap = end < LOG_START ? end : LOG_START;
       // Older leads (before ~8 Dec) only carry the handler's user id — the
@@ -1885,6 +1886,55 @@ router.get('/admin/leads/report', authenticate, authorize('admin'), async (req, 
         p.lead_ids.add(l.id);
         p.statuses[l.status] = (p.statuses[l.status] || 0) + 1;
         (p.outcome_sets[l.status] = p.outcome_sets[l.status] || new Set()).add(l.id);
+      }
+    }
+    // Leads typed into the sheet already marked Booked/Completed start in the
+    // panel with that status, so no save ever "moves" them there and the log
+    // has nothing to credit. Credit the person handling the lead (the panel's
+    // "Handled by") for the seeded outcome, dated when the lead arrived —
+    // unless someone's save did log a move into that status (then that save
+    // already counts, for whoever made it).
+    {
+      const seedFrom = rangeStart > LOG_START ? rangeStart : LOG_START;
+      if (seedFrom < end) {
+        const leadsService = require('../services/leads.service');
+        const fresh = await Lead.findAll({
+          where: { createdAt: { [Op.gte]: seedFrom, [Op.lt]: end }, raw: { [Op.ne]: null } },
+          attributes: ['id', 'raw', 'status_updated_by', 'status_updated_by_name'],
+        });
+        const seeded = [];
+        for (const l of fresh) {
+          let raw = null;
+          try { raw = JSON.parse(l.raw); } catch (_) { continue; }
+          const s = leadsService.seedStatus(raw || {});
+          if (s === 'booked' || s === 'completed') seeded.push({ lead: l, status: s });
+        }
+        if (seeded.length) {
+          const logged = await LeadActivity.findAll({
+            where: {
+              lead_id: seeded.map((x) => x.lead.id),
+              action: 'update',
+              new_status: ['booked', 'completed'],
+              user_name: { [Op.ne]: 'System' },
+            },
+            attributes: ['lead_id', 'old_status', 'new_status'],
+          });
+          const moved = new Set(logged.filter((a) => a.old_status !== a.new_status).map((a) => `${a.lead_id}:${a.new_status}`));
+          const missing = [...new Set(seeded.filter((x) => !x.lead.status_updated_by_name && x.lead.status_updated_by).map((x) => x.lead.status_updated_by))];
+          const nameById = {};
+          if (missing.length) {
+            const { User } = require('../models');
+            for (const u of await User.findAll({ where: { id: missing }, attributes: ['id', 'name', 'phone'] })) nameById[u.id] = u.name || u.phone;
+          }
+          for (const { lead: l, status: s } of seeded) {
+            if (moved.has(`${l.id}:${s}`)) continue;
+            const n = l.status_updated_by_name || nameById[l.status_updated_by];
+            if (!n || n === 'System') continue; // nobody has handled it in the panel yet
+            const p = per[n] || (per[n] = { name: n, actions: 0, updates: 0, assigns: 0, lead_ids: new Set(), follow_ups_set: 0, statuses: {}, outcome_sets: {} });
+            p.lead_ids.add(l.id);
+            (p.outcome_sets[s] = p.outcome_sets[s] || new Set()).add(l.id);
+          }
+        }
       }
     }
     // Current portfolio (point-in-time, not range-bound): how many leads each
