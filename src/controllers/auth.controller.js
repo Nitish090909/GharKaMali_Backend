@@ -7,20 +7,16 @@ const { resolveGeofence } = require('../utils/geo');
 
 // Send OTP
 
-// TEST accounts (QA + app-store review logins). For these phone numbers no OTP
-// is ever sent — the fixed OTP below is simply accepted, and the account
-// self-provisions on first login:
-//   9999999999 -> customer app     9333333333 -> gardener app (seeded demo gardener)
-// (one number can hold only ONE role, hence two numbers). Override the list
-// with TEST_LOGIN_PHONES / OTP with TEST_LOGIN_OTP; set TEST_LOGIN_DISABLED=true
-// to switch the whole mechanism off.
+// DEMO logins: only the three demo gardener accounts (one per engagement model,
+// see demoAccounts.service — created at boot, job offers paused). For these
+// numbers no OTP is sent and the fixed OTP below is accepted. Nothing
+// self-provisions. The old test numbers (9999999999 / 9333333333, and any
+// TEST_LOGIN_PHONES list) no longer bypass OTP. TEST_LOGIN_OTP overrides the
+// code; TEST_LOGIN_DISABLED=true switches demo logins off.
 const TEST_OTP = () => process.env.TEST_LOGIN_OTP || '123456';
 const isTestPhone = (phone) => {
   if (process.env.TEST_LOGIN_DISABLED === 'true') return false;
-  const phones = (process.env.TEST_LOGIN_PHONES || '9999999999,9333333333')
-    .split(',').map((x) => x.trim()).filter(Boolean);
-  // Demo gardener accounts (one per engagement model) always use the test OTP.
-  return phones.includes(String(phone)) || require('../services/demoAccounts.service').DEMO_PHONES.includes(String(phone));
+  return require('../services/demoAccounts.service').DEMO_PHONES.includes(String(phone));
 };
 const isTestLogin = (phone, otp) => isTestPhone(phone) && String(otp) === TEST_OTP();
 
@@ -30,8 +26,8 @@ exports.sendOtp = async (req, res) => {
     if (!phone || !/^\d{10}$/.test(phone)) {
       return res.status(400).json({ success: false, message: 'Invalid phone number' });
     }
-    // Test numbers: send nothing, create nothing — verify/gardener-login accept
-    // the fixed test OTP and self-provision the account there.
+    // Demo gardener numbers: send nothing, create nothing — gardener-login
+    // accepts the fixed demo OTP for those existing accounts.
     if (isTestPhone(phone)) {
       return res.json({ success: true, message: 'OTP sent successfully' });
     }
@@ -89,10 +85,7 @@ exports.verifyOtp = async (req, res) => {
     const staticMode = process.env.USE_STATIC_OTP === 'true';
     const staticOtp = process.env.STATIC_OTP || '123456';
 
-    if (isTestLogin(phone, otp)) {
-      // Test account — skip real OTP checks; a missing user falls through to
-      // the new-customer creation below, so the account self-provisions.
-    } else if (staticMode) {
+    if (staticMode) {
       if (otp !== staticOtp) return res.status(400).json({ success: false, message: 'Invalid OTP' });
     } else {
       // Real OTP: must match the code stored at sendOtp and not be expired.
@@ -513,28 +506,7 @@ exports.gardenerLogin = async (req, res) => {
     const { phone, otp, fcm_token } = req.body;
     const staticOtp = process.env.STATIC_OTP || '123456';
 
-    let user = await User.findOne({ where: { phone, role: 'gardener' } });
-    // Test account (9333333333 by default): self-provision an approved gardener
-    // on first login so the demo works with zero setup. If some earlier flow
-    // claimed the number as a customer, convert that row instead (phone is unique).
-    if (!user && isTestLogin(phone, otp)) {
-      const existingAny = await User.findOne({ where: { phone } });
-      // Only a plain customer row may be converted — never a staff account
-      // that happens to share a test number (e.g. the seeded admin).
-      if (existingAny && existingAny.role !== 'customer') {
-        return res.status(403).json({ success: false, message: 'This number belongs to another account type' });
-      }
-      if (existingAny) {
-        await existingAny.update({ role: 'gardener', is_active: true, is_approved: true });
-        user = existingAny;
-      } else {
-        user = await User.create({
-          name: 'Test Gardener', phone, role: 'gardener',
-          is_active: true, is_approved: true, referral_code: `GKM${phone.slice(-6)}`,
-        });
-      }
-      await GardenerProfile.findOrCreate({ where: { user_id: user.id }, defaults: { experience_years: 1, bio: 'Demo account for testing & app review.' } });
-    }
+    const user = await User.findOne({ where: { phone, role: 'gardener' } });
     if (!user) return res.status(404).json({ success: false, message: 'Gardener not found' });
     if (!user.is_active) return res.status(403).json({ success: false, message: 'Account is deactivated. Contact support.' });
     // Not yet approved: still onboarding (policy 12a.1 — T&C, documents and
@@ -542,10 +514,10 @@ exports.gardenerLogin = async (req, res) => {
     // sign in; dispatch only ever offers jobs to approved, eligible gardeners.
     const loginProfile = await GardenerProfile.findOne({ where: { user_id: user.id }, attributes: ['engagement_status'] });
     const onboardingOnly = !user.is_approved && loginProfile && (loginProfile.engagement_status === 'PENDING' || loginProfile.engagement_status == null);
-    if (!user.is_approved && !onboardingOnly && !isTestLogin(phone, otp)) return res.status(403).json({ success: false, message: 'Account not yet approved' });
+    if (!user.is_approved && !onboardingOnly) return res.status(403).json({ success: false, message: 'Account not yet approved' });
 
     if (isTestLogin(phone, otp)) {
-      // designated test account — skip real OTP verification
+      // one of the demo gardener accounts — fixed OTP, no SMS
     } else if (process.env.USE_STATIC_OTP === 'true') {
       if (otp !== staticOtp) return res.status(400).json({ success: false, message: 'Invalid OTP' });
     } else {

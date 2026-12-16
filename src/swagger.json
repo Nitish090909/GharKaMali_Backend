@@ -3,7 +3,7 @@
   "info": {
     "title": "GharKaMali API",
     "version": "2.2.0",
-    "description": "Complete gardening platform API — Customer, Gardener, Supervisor & Admin panels.\n\n**Static OTP for development:** `123456` (set `USE_STATIC_OTP=true` in .env)\n\n**Admin seed credentials:** Phone `9999999999` / Password `Admin@123`\n\n**Auth flow:** `POST /auth/send-otp` → `POST /auth/verify-otp` → use returned `token` as `Bearer <token>`",
+    "description": "Complete gardening platform API — Customer, Gardener, Supervisor & Admin panels.\n\n**Static OTP for development:** `123456` (set `USE_STATIC_OTP=true` in .env)\n\n**Auth flow:** `POST /auth/send-otp` → `POST /auth/verify-otp` → use returned `token` as `Bearer <token>`",
     "x-frontend-notes": {
       "missing_backend_endpoints": [
         "GET /admin/blogs - does not exist; FE should use GET /blogs instead",
@@ -430,7 +430,7 @@
           "Auth"
         ],
         "summary": "Admin / Supervisor password login",
-        "description": "Password-based login for admin and supervisor roles. Seed admin: phone `9999999999`, password `Admin@123`.",
+        "description": "Password-based login for admin and supervisor roles.",
         "requestBody": {
           "required": true,
           "content": {
@@ -443,11 +443,11 @@
                 "properties": {
                   "phone": {
                     "type": "string",
-                    "example": "9999999999"
+                    "example": "9876543210"
                   },
                   "password": {
                     "type": "string",
-                    "example": "Admin@123"
+                    "example": "your-password"
                   }
                 }
               }
