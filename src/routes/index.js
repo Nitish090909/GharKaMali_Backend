@@ -2797,7 +2797,7 @@ router.patch('/admin/bookings/:id/status', authenticate, authorize('admin'), asy
   try {
     const { Booking, BookingLog, User } = require('../models');
     const { status, reason } = req.body;
-    const VALID = ['pending', 'assigned', 'en_route', 'arrived', 'in_progress', 'completed', 'cancelled', 'failed'];
+    const VALID = ['pending', 'assigned', 'en_route', 'arrived', 'in_progress', 'completed', 'cancelled', 'failed', 'customer_no_show'];
     if (!VALID.includes(status)) {
       return res.status(400).json({ success: false, message: `status must be one of: ${VALID.join(', ')}` });
     }
@@ -2825,7 +2825,7 @@ router.patch('/admin/bookings/:id/status', authenticate, authorize('admin'), asy
     try {
       await BookingLog.create({
         booking_id: booking.id,
-        event_type: VALID.includes(status) && status !== 'pending' ? status : 'created',
+        event_type: status === 'customer_no_show' ? 'failed' : (VALID.includes(status) && status !== 'pending' ? status : 'created'),
         actor_id: req.user.id, actor_role: req.user.role,
         meta: { corrected_from: oldStatus, corrected_to: status },
         description: `Status corrected by ${req.user.name || req.user.role} (${req.user.role}): ${oldStatus} → ${status}${reason ? ` (${reason})` : ''}`,

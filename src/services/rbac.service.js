@@ -71,7 +71,7 @@ const MODULES = [
   { key: 'wallet',          label: 'Wallet & Cashback',             prefixes: ['wallet'] },
   { key: 'expenses',        label: 'Expenses & Vendor Bills',       prefixes: ['expenses'] },
   { key: 'shop',            label: 'Shop',                          prefixes: ['shop', 'product-zone-prices'] },
-  { key: 'pricing',         label: 'Pricing, Plans & Zones',        prefixes: ['plans', 'addons', 'pricing', 'surcharges', 'price-hike', 'zones', 'geofence', 'blocked-dates', 'coupons'] },
+  { key: 'pricing',         label: 'Pricing, Plans & Zones',        prefixes: ['plans', 'addons', 'pricing', 'surcharges', 'price-hike', 'zones', 'geofence', 'blocked-dates', 'coupons', 'zone-pincodes', 'hsn-master'] },
   { key: 'marketing',       label: 'Content & Marketing',           prefixes: ['blogs', 'cities', 'faqs', 'taglines', 'banners', 'tags', 'contacts', 'notifications', 'reviews'] },
   { key: 'support',         label: 'Complaints & SLA',              prefixes: ['complaints', 'sla'] },
   { key: 'team_attendance', label: 'Staff Attendance',              prefixes: ['staff-attendance'] },
