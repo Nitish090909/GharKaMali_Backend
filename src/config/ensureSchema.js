@@ -183,8 +183,11 @@ const STATEMENTS = [
   'ALTER TABLE visit_materials ADD COLUMN material_type VARCHAR(30) NULL',
   'ALTER TABLE visit_materials ADD COLUMN next_due_date DATE NULL',
 
-  // 'dispatched' logs every dispatch-engine lifecycle event (details in meta).
-  "ALTER TABLE booking_logs MODIFY COLUMN event_type ENUM('created','assigned','en_route','arrived','otp_sent','otp_accepted','in_progress','completed','cancelled','failed','reassigned','rescheduled','dispatched') NOT NULL",
+  // 'dispatched' logs every dispatch-engine lifecycle event (details in meta);
+  // 'visit_extra' every visit-extras event (16 Dec 2026). Keep the list
+  // COMPLETE in this one statement: an older MODIFY without a newer value would
+  // run first on every boot and blank the rows that use it.
+  "ALTER TABLE booking_logs MODIFY COLUMN event_type ENUM('created','assigned','en_route','arrived','otp_sent','otp_accepted','in_progress','completed','cancelled','failed','reassigned','rescheduled','dispatched','visit_extra') NOT NULL",
 
   // Monthly-plan renewals: each paid renewal gets its own GST invoice number
   // (ONL series), and keeps the period it replaced for the earlier invoice.
@@ -344,6 +347,10 @@ const STATEMENTS = [
   'ALTER TABLE dispatch_offers ADD COLUMN cancel_exempt TINYINT(1) NOT NULL DEFAULT 0',
   'ALTER TABLE gardener_profiles ADD COLUMN offers_paused_at DATETIME NULL',
   'ALTER TABLE gardener_profiles ADD COLUMN offers_paused_reason VARCHAR(255) NULL',
+  // Visit extras (16 Dec 2026): booking_extras is a new table created by
+  // sync(); its payments use their own type so they are never mistaken for the
+  // booking's own payment (cancel / refund / reports). Keep the list COMPLETE.
+  "ALTER TABLE payments MODIFY COLUMN type ENUM('booking','subscription','refund','wallet_topup','order','booking_extra') NOT NULL",
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

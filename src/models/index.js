@@ -764,6 +764,36 @@ const BookingTimeAddon = sequelize.define('BookingTimeAddon', {
   payment_status: { type: DataTypes.ENUM('pending', 'paid', 'refunded'), defaultValue: 'pending' }
 }, { tableName: 'booking_time_addons', underscored: true });
 
+// ─── BOOKING EXTRA (visit extras, 16 Dec 2026) ────────────────────────────────
+// Extra plants and/or extra time bought DURING a one-time visit. Started by the
+// customer (pending_payment) or asked for by the gardener (requested → the
+// customer pays or declines). Nothing touches the booking until it is paid;
+// fulfilment (services/visitExtras.service.js) then applies it once.
+const BookingExtra = sequelize.define('BookingExtra', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  booking_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'bookings', key: 'id' } },
+  requested_by: { type: DataTypes.INTEGER },
+  requested_by_role: { type: DataTypes.ENUM('customer', 'gardener'), allowNull: false },
+  extra_plants: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  time_blocks: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  minutes: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  plants_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 }, // pre-GST
+  time_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },   // pre-GST (block price is GST-inclusive)
+  gst_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  total_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  lines: { type: DataTypes.JSON },
+  note: { type: DataTypes.STRING(300) },
+  status: { type: DataTypes.ENUM('requested', 'pending_payment', 'paid', 'declined', 'expired', 'cancelled'), allowNull: false, defaultValue: 'pending_payment' },
+  wallet_amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+  razorpay_order_id: { type: DataTypes.STRING(100) },
+  payment_id: { type: DataTypes.STRING(100) },
+  paid_at: { type: DataTypes.DATE },
+  expires_at: { type: DataTypes.DATE },
+}, {
+  tableName: 'booking_extras', underscored: true,
+  indexes: [{ fields: ['booking_id', 'status'] }, { fields: ['status', 'expires_at'] }],
+});
+
 // ─── BOOKING TRACKING ─────────────────────────────────────────────────────────
 const BookingTracking = sequelize.define('BookingTracking', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -867,7 +897,9 @@ const Payment = sequelize.define('Payment', {
   // Rupees paid from the customer's wallet; the Razorpay order (if any) covers
   // amount − wallet_applied. Debited from the wallet ledger at fulfillment.
   wallet_applied: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
-  type: { type: DataTypes.ENUM('booking', 'subscription', 'refund', 'wallet_topup', 'order'), allowNull: false },
+  // booking_extra = extra plants/time paid during a one-time visit (booking_id
+  // = the visit, notes = 'booking_extra:<id>'). Never a separate invoice.
+  type: { type: DataTypes.ENUM('booking', 'subscription', 'refund', 'wallet_topup', 'order', 'booking_extra'), allowNull: false },
   status: { type: DataTypes.ENUM('pending', 'success', 'failed', 'refunded'), defaultValue: 'pending' },
   payment_method: { type: DataTypes.STRING(50) },
   transaction_id: { type: DataTypes.STRING(100) },
@@ -1254,7 +1286,7 @@ const BookingLog = sequelize.define('BookingLog', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   booking_id: { type: DataTypes.INTEGER, allowNull: false, references: { model: 'bookings', key: 'id' } },
   event_type: {
-    type: DataTypes.ENUM('created', 'assigned', 'en_route', 'arrived', 'otp_sent', 'otp_accepted', 'in_progress', 'completed', 'cancelled', 'failed', 'reassigned', 'rescheduled', 'dispatched'),
+    type: DataTypes.ENUM('created', 'assigned', 'en_route', 'arrived', 'otp_sent', 'otp_accepted', 'in_progress', 'completed', 'cancelled', 'failed', 'reassigned', 'rescheduled', 'dispatched', 'visit_extra'),
     allowNull: false
   },
   actor_id: { type: DataTypes.INTEGER, references: { model: 'users', key: 'id' } },
@@ -2223,6 +2255,8 @@ ZonePincode.belongsTo(Geofence, { foreignKey: 'geofence_id', as: 'zone', constra
 BookingTimeAddon.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
 BookingTimeAddon.belongsTo(User, { foreignKey: 'requested_by', as: 'requester' });
 Booking.hasMany(BookingTimeAddon, { foreignKey: 'booking_id', as: 'timeAddons' });
+BookingExtra.belongsTo(Booking, { foreignKey: 'booking_id', as: 'booking' });
+Booking.hasMany(BookingExtra, { foreignKey: 'booking_id', as: 'visitExtras' });
 
 PlantIdentification.belongsTo(User, { foreignKey: 'user_id', as: 'user' });
 User.hasMany(PlantIdentification, { foreignKey: 'user_id', as: 'plantIdentifications' });
@@ -2365,6 +2399,7 @@ module.exports = {
   ZonePincode,
   HsnMaster,
   BookingTimeAddon,
+  BookingExtra,
   SLAConfig,
   SLABreach,
   Complaint,
