@@ -184,6 +184,8 @@ sequelize.authenticate()
   })
   .then(() => require('./services/demoAccounts.service').ensureDemoGardeners()
     .catch(err => console.error('⚠️  demo gardener setup failed (continuing anyway):', err.message)))
+  .then(() => require('./services/demoAccounts.service').removeOldTestAccounts()
+    .catch(err => console.error('⚠️  old test account cleanup failed (continuing anyway):', err.message)))
   .then(() => require('./services/privateFiles.service').migrateLegacy()
     // ID proofs / KYC documents → private storage (nginx serves /uploads publicly).
     .catch(err => console.error('⚠️  private file migration failed (continuing anyway):', err.message)))
