@@ -690,6 +690,13 @@ exports.getBookingDetail = async (req, res) => {
       // the visit is live (accepted → in progress), hidden again once closed.
       if (data.customer && !GARDENER_CONTACT_STATUSES.includes(data.status)) data.customer.phone = null;
     }
+    // Visit extras: paid extras in order (staff: every extra, all statuses),
+    // the visit length incl. paid extra time, and the planned end.
+    try {
+      const extrasSvc = require('../services/visitExtras.service');
+      await extrasSvc.expireStale({ bookingId: booking.id });
+      Object.assign(data, await extrasSvc.detailFields(booking, { all: access === 'staff' }));
+    } catch (e) { console.error('[extras] booking detail fields failed:', e.message); }
     res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -720,92 +727,12 @@ function pickPublicGardenerProfile(gp) {
   return out;
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// Customer: request a TIME ADDON on an on-demand booking.
-// Each call adds one block of `time_addon_minutes` at `time_addon_price`,
-// both configured per geofence/zone by the admin. Block size defaults to 30.
-// ───────────────────────────────────────────────────────────────────────────
+// Legacy customer time add-on (old app builds): it added UNPAID time to the
+// visit. Extra time is now bought and paid during the visit through
+// /bookings/:id/extras (visit extras, 16 Dec 2026), so this endpoint only tells
+// the old app to update. GET /bookings/:id/time-addons keeps working.
 exports.requestTimeAddon = async (req, res) => {
-  try {
-    const bookingId = parseInt(req.params.id);
-    const blocks = Math.max(1, parseInt(req.body.blocks) || 1); // allow buying N blocks at once
-
-    const booking = await Booking.findByPk(bookingId);
-    if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
-    if (booking.customer_id !== req.user.id) return res.status(403).json({ success: false, message: 'Not your booking' });
-    if (booking.booking_type !== 'ondemand') return res.status(400).json({ success: false, message: 'Time addons are only available for on-demand visits' });
-
-    // Customer can only add time AFTER they've shared the OTP and the visit has started.
-    if (booking.status !== 'in_progress' || !booking.otp_verified) {
-      return res.status(400).json({ success: false, message: 'Extra time can only be added after the gardener has started the visit (OTP verified).' });
-    }
-
-    // Resolve zone config (prefer geofence_id, then zone_id)
-    const geofence = booking.geofence_id ? await Geofence.findByPk(booking.geofence_id) : null;
-    if (!geofence) return res.status(400).json({ success: false, message: 'No service zone found for this booking' });
-
-    const minutesPerBlock = parseInt(geofence.time_addon_minutes) || 30;
-    const pricePerBlock = parseFloat(geofence.time_addon_price);
-    if (!pricePerBlock || pricePerBlock <= 0) {
-      return res.status(400).json({ success: false, message: 'Time addon is not configured for this zone. Please contact support.' });
-    }
-
-    const minutes = minutesPerBlock * blocks;
-    const amount = pricePerBlock * blocks;
-
-    const addon = await BookingTimeAddon.create({
-      booking_id: booking.id,
-      minutes,
-      amount,
-      requested_by: req.user.id,
-      status: 'accepted',         // auto-accepted — customer-initiated
-      payment_status: 'pending',  // settled at visit completion / via existing payment flow
-    });
-
-    await booking.update({
-      extra_time_minutes: (booking.extra_time_minutes || 0) + minutes,
-      extra_time_amount: parseFloat(booking.extra_time_amount || 0) + amount,
-      total_amount: parseFloat(booking.total_amount || 0) + amount,
-    });
-
-    await logBookingEvent(booking.id, 'time_addon', req.user.id, 'customer',
-      { minutes, amount, blocks },
-      `Customer added ${minutes} mins (+₹${amount}) to the visit`);
-
-    // Notify gardener
-    if (booking.gardener_id) {
-      try {
-        const notificationService = require('../services/notification.service');
-        await notificationService.notifyUser(booking.gardener_id, {
-          title: '⏱️ Extra time requested',
-          body: `Customer extended the visit by ${minutes} mins (+₹${amount}).`,
-          type: 'info',
-          data: { booking_id: booking.id, minutes, amount }
-        });
-        const gardener = await User.findByPk(booking.gardener_id);
-        if (gardener?.fcm_token) {
-          await notify.custom?.(gardener.fcm_token, '⏱️ Extra time requested',
-            `Customer added ${minutes} mins (+₹${amount}) to booking ${booking.booking_number}`);
-        }
-      } catch (_) {}
-    }
-
-    res.status(201).json({
-      success: true,
-      message: `Added ${minutes} minutes (+₹${amount})`,
-      data: {
-        addon,
-        booking: {
-          id: booking.id,
-          extra_time_minutes: booking.extra_time_minutes,
-          extra_time_amount: booking.extra_time_amount,
-          total_amount: booking.total_amount
-        }
-      }
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
+  res.status(410).json({ success: false, code: 'UPDATE_REQUIRED', message: 'Update the app to add and pay for extra time.' });
 };
 
 exports.getTimeAddons = async (req, res) => {
@@ -923,6 +850,8 @@ exports.updateBookingStatus = async (req, res) => {
     // Handle failed visit (customer unavailable)
     if (status === 'failed') {
       await booking.update({ status: 'failed', gardener_notes: gardener_notes || 'Customer unavailable' });
+      require('../services/visitExtras.service').expireStale({ bookingId: booking.id })
+        .catch(e => console.error('[extras] expiry on failed visit failed:', e.message));
       const customer = await User.findByPk(booking.customer_id);
       if (customer) {
         await sendWhatsApp(customer.phone, `⚠️ *GharKaMali*\nYour gardener arrived for booking ${booking.booking_number} but couldn't reach you. The visit has been marked failed. Please reschedule or contact support.`);
@@ -1005,48 +934,26 @@ exports.updateBookingStatus = async (req, res) => {
         updates.checkout_longitude = outLng;
       }
 
-      if (extra_plants > 0) {
-        // Extra plants found at the visit (16 Dec ruling): slab price for the
-        // new total minus the slab price for the plants booked — using the
-        // slab table frozen on the booking (the zone's current table for
-        // bookings priced before the slab change). Past the last range the
-        // last price holds (a visit can't be refused) and ops are told to quote.
-        const pricingEngine = require('../services/oneTimePricing');
-        const snap = pricingEngine.parseJson(booking.pricing_snapshot);
-        const v2 = !!booking.coupon_pre_tax && snap && snap.version === 2;
-        const zoneRow = v2 ? null : await Geofence.findByPk(booking.geofence_id || booking.zone_id);
-        const rates = v2 ? pricingEngine.zonePricing({ id: snap.zone_id, plant_price_slabs: snap.slabs })
-                         : pricingEngine.zonePricing(zoneRow || {});
-        const charge = (n) => pricingEngine.serviceCharge(n, rates, { extendBeyondMax: true });
-        const booked = Math.max(pricingEngine.MIN_PLANTS, parseInt(booking.plant_count) || 0);
-        const found = parseInt(extra_plants, 10) || 0; // multipart sends strings
-        const after = charge(booked + found);
-        const extraAmt = Math.max(0, after.amount - charge(booked).amount);
-        updates.extra_plants = found;
-        updates.extra_amount = extraAmt;
-        if (v2 && extraAmt > 0) {
-          // GST on top at the service rate, and an invoice line of its own.
-          const svc = (snap.lines || []).find((l) => l.kind === 'service') || {};
-          const rate = svc.gst_rate != null ? Number(svc.gst_rate) : 18;
-          const gst = Math.round(extraAmt * rate) / 100;
-          const line = {
-            kind: 'extra_plants', ref: found,
-            description: `Extra plants found at the visit (${booked} → ${booked + found} plants)`,
-            hsn: svc.hsn || '998597', unit: 'Nos', qty: 1, unit_price: extraAmt, gross: extraAmt,
-            discount: 0, taxable: extraAmt, gst_rate: rate, gst, total: Math.round((extraAmt + gst) * 100) / 100,
-          };
-          updates.pricing_snapshot = { ...snap, lines: [...(snap.lines || []).filter((l) => l.kind !== 'extra_plants'), line] };
-          updates.total_amount = Math.round((parseFloat(booking.total_amount) + line.total) * 100) / 100;
-        } else {
-          updates.total_amount = parseFloat(booking.total_amount) + extraAmt;
-        }
-        if (after.beyond_max) {
-          require('../services/notification.service').notifyAdmins({
-            title: 'Extra plants beyond the price table',
-            body: `Booking ${booking.booking_number}: ${booked + found} plants found — above the ${after.max_plants}-plant table. Quote the difference manually.`,
-            type: 'warning', data: { booking_id: booking.id },
-          }).catch(() => {});
-        }
+      const reportedPlants = parseInt(extra_plants, 10) || 0; // multipart sends strings
+      if (reportedPlants > 0) {
+        // Visit extras (16 Dec 2026): extra plants are bought and PAID during
+        // the visit (/bookings/:id/extras) and are already on the booking. A
+        // count sent at completion no longer adds an unpaid charge — it is
+        // recorded on the booking log and ops are told to follow up.
+        const extrasSvc = require('../services/visitExtras.service');
+        let wouldCost = null;
+        try {
+          const c = extrasSvc.extraPlantsCharge(booking, await extrasSvc.pricingContext(booking), reportedPlants);
+          wouldCost = c.amount;
+        } catch (_) { /* the alert goes out without a price */ }
+        await logBookingEvent(booking.id, 'visit_extra', req.user.id, 'gardener',
+          { action: 'unpaid_reported', extra_plants: reportedPlants, slab_difference: wouldCost },
+          `Gardener reported ${reportedPlants} extra plant(s) at completion — not paid, not charged`);
+        require('../services/notification.service').notifyAdmins({
+          title: 'Unpaid extra plants reported',
+          body: `Booking ${booking.booking_number}: the gardener reported ${reportedPlants} extra plant(s) at completion that were not paid for${wouldCost ? ` (slab difference ₹${wouldCost} + GST)` : ''}. Follow up with the customer.`,
+          type: 'warning', data: { booking_id: booking.id, extra_plants: reportedPlants },
+        }).catch(() => {});
       }
 
       if (req.files) {
@@ -1100,6 +1007,10 @@ exports.updateBookingStatus = async (req, res) => {
     // Policy v1.1 earnings: job share (commission model) + compost commission
     // accrue once the completed status is persisted. Idempotent, best-effort.
     if (status === 'completed') {
+      // A gardener's unanswered extras request closes with the visit (a
+      // customer payment already under way may still finish in its 30 min).
+      require('../services/visitExtras.service').expireStale({ bookingId: booking.id })
+        .catch(e => console.error('[extras] expiry at completion failed:', e.message));
       require('../services/gardenerEarnings.service').accrueForCompletedBooking(booking.id)
         .catch(e => console.error('[earnings] completion accrual failed:', e.message));
 
@@ -1183,8 +1094,12 @@ exports.getGardenerJobs = async (req, res) => {
     });
 
     // Decision 5: customer phone only while the visit is live.
+    // Visit extras: paid extras, visit length incl. paid extra time, planned end.
+    let extraFields = {};
+    try { extraFields = await require('../services/visitExtras.service').detailFieldsMany(bookings); }
+    catch (e) { console.error('[extras] jobs list fields failed:', e.message); }
     const data = bookings.map((b) => {
-      const row = b.toJSON();
+      const row = { ...b.toJSON(), ...(extraFields[b.id] || {}) };
       if (row.customer && !GARDENER_CONTACT_STATUSES.includes(row.status)) row.customer.phone = null;
       return row;
     });
@@ -1289,6 +1204,8 @@ exports.cancelBooking = async (req, res) => {
     }
 
     await booking.update({ status: 'cancelled', cancellation_reason: reason });
+    require('../services/visitExtras.service').expireStale({ bookingId: booking.id })
+      .catch(e => console.error('[extras] expiry on cancel failed:', e.message));
 
     // Store products bought with the visit go back to stock (if they were taken).
     require('../services/bookingPricing.service').releaseBookingProducts(booking.id)

@@ -259,7 +259,15 @@ async function buildLegacyBookingInvoice(id) {
   const state = c?.state || b.geofenceRef?.state || '';
   const intra = isIntraState(b.service_address, state, b.geofenceRef?.city);
   const plan = b.subscription?.plan;
-  const total = Number(b.total_amount) || 0;
+  // Visit extras paid during the visit (v2 bookings carry them in the snapshot
+  // lines + time add-on rows instead). Their own lines are printed below; the
+  // original booking is detected and priced without them.
+  const { BookingExtra } = require('../models');
+  const paidExtras = BookingExtra
+    ? await BookingExtra.findAll({ where: { booking_id: b.id, status: 'paid' }, order: [['paid_at', 'ASC'], ['id', 'ASC']] }).catch(() => [])
+    : [];
+  const extrasPaid = round2(paidExtras.reduce((s, e) => s + (Number(e.total_amount) || 0), 0));
+  const total = round2((Number(b.total_amount) || 0) - extrasPaid);
   // total_amount is stored POST-discount; add the coupon back to recover the
   // undiscounted amount for the GST-detection below (and for pricing the lines).
   const discount = round2(Number(b.discount_amount) || 0);
@@ -322,6 +330,18 @@ async function buildLegacyBookingInvoice(id) {
   }
 
   const rows = buildLineRows(inputs, { inclusive: !gstAddedOnTop, intra });
+  for (const e of paidExtras) {
+    let lines = e.lines;
+    if (typeof lines === 'string') { try { lines = JSON.parse(lines); } catch { lines = []; } }
+    for (const l of Array.isArray(lines) ? lines : []) {
+      if (!(Number(l.total) > 0)) continue;
+      const inclusive = l.kind === 'extra_time'; // time block price is GST-inclusive
+      rows.push(...buildLineRows([{
+        description: l.description, hsn: l.hsn || SERVICE_SAC, qty: 1, unit: l.unit || 'Nos',
+        taxableOverride: inclusive ? Number(l.total) : Number(l.taxable) || 0, gstRate: Number(l.gst_rate) || 18,
+      }], { inclusive, intra }));
+    }
+  }
   // Number is minted at booking creation (afterCreate hook); this call just
   // reads it back — or mints as a fallback for records that pre-date the hook.
   const issue = await getOrCreateInvoiceIssue('booking', b.id);
