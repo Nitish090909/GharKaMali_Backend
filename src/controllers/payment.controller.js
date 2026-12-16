@@ -175,11 +175,22 @@ async function entityAmount(type, id) {
     return s ? parseFloat(s.amount_paid || (s.plan && s.plan.price)) || 0 : 0;
   }
   if (type === 'order') { const o = await Order.findByPk(id); return o ? parseFloat(o.total_amount) || 0 : 0; }
+  if (type === 'booking_extra') {
+    const e = await require('../models').BookingExtra.findByPk(id);
+    return e ? parseFloat(e.total_amount) || 0 : 0;
+  }
   return 0;
 }
 
 // Mark a single entity paid/active.
-async function fulfillEntity(type, id) {
+async function fulfillEntity(type, id, opts = {}) {
+  if (type === 'booking_extra') {
+    // Visit extra: applied to its booking exactly once (conditional flip in the
+    // service). No invoice number of its own — the lines land on the booking's
+    // invoice — and no separate finance mail / cashback.
+    await require('../services/visitExtras.service').fulfill(id, opts);
+    return;
+  }
   if (type === 'booking') {
     // Conditional flip so the verify call and the webhook (which can both
     // land) announce the booking exactly once.
@@ -336,13 +347,39 @@ async function notifyBookingVoided(bookingId) {
 // safe to call from both the verify endpoint and the webhook.
 async function fulfillPayment(payment, gatewayResponse) {
   if (payment.status === 'success') return; // already fulfilled
-  await payment.update({
+  // Conditional flip: the verify call and the webhook can land together; only
+  // the caller that flips the row fulfils (no double wallet debit).
+  const [flipped] = await Payment.update({
     status: 'success',
     txn_id: gatewayResponse?.razorpay_payment_id || payment.txn_id,
     gateway_response: gatewayResponse || null
-  });
+  }, { where: { id: payment.id, status: { [require('sequelize').Op.ne]: 'success' } } });
+  if (!flipped) return;
+  payment.status = 'success';
 
   const walletService = require('../services/wallet.service');
+
+  // Visit extra (extra plants / time during a one-time visit): debit the
+  // wallet share quoted at order time, then apply the extra to its booking.
+  if (payment.type === 'booking_extra') {
+    const extraId = parseInt(String(payment.notes || '').split(':')[1], 10);
+    const walletApplied = Number(payment.wallet_applied) || 0;
+    if (walletApplied > 0) {
+      try {
+        await walletService.debit(payment.user_id, Math.round(walletApplied * 100), {
+          purposeType: 'booking_extra', purposeId: extraId || payment.id,
+          note: `Paid towards ${payment.payment_for || 'visit extra'}`, allowPartial: true,
+        });
+      } catch (e) { console.error('[wallet] visit-extra split debit failed:', e.message); }
+    }
+    if (extraId) {
+      await fulfillEntity('booking_extra', extraId, {
+        paymentRef: gatewayResponse?.razorpay_payment_id || payment.transaction_id,
+        walletAmount: walletApplied, source: gatewayResponse?.source || 'razorpay',
+      });
+    }
+    return;
+  }
 
   if (payment.type === 'wallet_topup') {
     // Ledger credit (never expires). Idempotent: unique on (type, source) so a
@@ -409,10 +446,20 @@ async function fulfillPayment(payment, gatewayResponse) {
 exports.createRazorpayOrder = async (req, res) => {
   try {
     const { type, booking_id, subscription_id, order_id, geofence_id, fulfill } = req.body;
+    const booking_extra_id = parseInt(req.body.booking_extra_id, 10) || null;
+    let extraBookingId = null; // visit extra: the booking it belongs to
     let amount = 0;
     let productinfo = 'GharKaMali';
     let notes = null;
     const combined = Array.isArray(fulfill) && fulfill.length > 0;
+    // A visit extra is paid on its own (ownership + expiry are checked below);
+    // never as a cart line, never as a free-amount payment.
+    if (combined && fulfill.some((e) => e && e.type === 'booking_extra')) {
+      return res.status(400).json({ success: false, message: 'Pay a visit extra on its own (type booking_extra)' });
+    }
+    if (!combined && type === 'booking_extra' && !booking_extra_id) {
+      return res.status(400).json({ success: false, message: 'booking_extra_id is required' });
+    }
 
     // A booking whose price was revised by ops (booking-specific surcharge)
     // can't be paid until the customer accepts the new total.
@@ -430,6 +477,10 @@ exports.createRazorpayOrder = async (req, res) => {
       amount = await entityAmount('booking', booking_id); productinfo = `Booking ${booking_id}`;
     } else if (type === 'subscription' && subscription_id) {
       amount = await entityAmount('subscription', subscription_id); productinfo = `Subscription ${subscription_id}`;
+    } else if (type === 'booking_extra') {
+      const { extra } = await require('../services/visitExtras.service').payableExtra(booking_extra_id, null, req.user.id);
+      amount = parseFloat(extra.total_amount) || 0; productinfo = `Visit extra ${extra.id}`; notes = `booking_extra:${extra.id}`;
+      extraBookingId = extra.booking_id;
     } else if (type === 'order' && order_id) {
       amount = await entityAmount('order', order_id); productinfo = `Order ${order_id}`; notes = `order:${order_id}`;
     } else {
@@ -473,7 +524,7 @@ exports.createRazorpayOrder = async (req, res) => {
     if (walletApplied >= amount) {
       const walletService = require('../services/wallet.service');
       const purposeType = combined ? 'cart' : (type === 'order' ? 'order' : type);
-      const purposeId = booking_id || subscription_id || order_id || null;
+      const purposeId = (type === 'booking_extra' ? booking_extra_id : null) || booking_id || subscription_id || order_id || null;
       try {
         await walletService.debit(req.user.id, Math.round(amount * 100), {
           purposeType, purposeId, note: `Paid towards ${productinfo}`,
@@ -484,7 +535,7 @@ exports.createRazorpayOrder = async (req, res) => {
       }
       const payment = await Payment.create({
         user_id: req.user.id,
-        booking_id: (!combined && booking_id) || null,
+        booking_id: (!combined && (extraBookingId || booking_id)) || null,
         subscription_id: (!combined && subscription_id) || null,
         geofence_id: geofence_id || null,
         amount,
@@ -502,6 +553,7 @@ exports.createRazorpayOrder = async (req, res) => {
       } else if (type === 'booking' && booking_id) await fulfillEntity('booking', booking_id);
       else if (type === 'subscription' && subscription_id) await fulfillEntity('subscription', subscription_id);
       else if (type === 'order' && order_id) await fulfillEntity('order', order_id);
+      else if (type === 'booking_extra') await fulfillEntity('booking_extra', booking_extra_id, { paymentRef: payment.transaction_id, walletAmount: amount, source: 'wallet' });
       return res.json({
         success: true,
         data: { wallet_paid: true, wallet_applied: amount, amount: 0, payment_id: payment.id, description: productinfo }
@@ -518,7 +570,7 @@ exports.createRazorpayOrder = async (req, res) => {
 
     await Payment.create({
       user_id: req.user.id,
-      booking_id: (!combined && booking_id) || null,
+      booking_id: (!combined && (extraBookingId || booking_id)) || null,
       subscription_id: (!combined && subscription_id) || null,
       geofence_id: geofence_id || null,
       amount,
@@ -530,6 +582,11 @@ exports.createRazorpayOrder = async (req, res) => {
       payment_for: productinfo,
       notes
     });
+    if (type === 'booking_extra' && !combined) {
+      await require('../models').BookingExtra.update(
+        { razorpay_order_id: rzpOrder.id, wallet_amount: walletApplied },
+        { where: { id: booking_extra_id, status: 'pending_payment' } });
+    }
 
     res.json({
       success: true,
@@ -586,6 +643,15 @@ exports.cancelRazorpayPayment = async (req, res) => {
     if (payment.status === 'failed') return res.json({ success: true, message: 'Already cancelled' }); // idempotent
 
     await payment.update({ status: 'failed' });
+
+    // A visit extra's checkout was dismissed: the VISIT is untouched (never
+    // cancelEntity('booking') here). The customer's own extra is cancelled; a
+    // gardener's request goes back to `requested`.
+    if (payment.type === 'booking_extra') {
+      const extraId = parseInt(String(payment.notes || '').split(':')[1], 10);
+      if (extraId) await require('../services/visitExtras.service').onCheckoutDismissed(extraId, lookupId);
+      return res.json({ success: true, message: 'Payment cancelled' });
+    }
 
     // Void everything this payment covered — same shape as fulfillPayment.
     let fulfillList = null;

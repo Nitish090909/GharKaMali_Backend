@@ -178,6 +178,52 @@ async function accrueForCompletedBooking(bookingId) {
   }
 }
 
+// ─── Visit extra paid AFTER the completion accrual (visit extras, 16 Dec) ────
+// A paid extra lands on booking.extra_amount / extra_time_amount, so the
+// completion accrual already counts every extra paid before it runs. An extra
+// whose payment finishes after completion (allowed within its 30 minutes) is
+// topped up here: the job share on the booking cost not yet accrued, at the
+// same % as the booking's own job_share line. Idempotent per extra.
+async function accrueForPaidExtra(bookingId, extraId) {
+  const booking = await Booking.findByPk(bookingId);
+  if (!booking || booking.status !== 'completed' || !booking.gardener_id) return null;
+  const gid = booking.gardener_id;
+  const share = await GardenerEarning.findOne({ where: { gardener_id: gid, entry_type: 'job_share', source_type: 'booking', source_id: booking.id } });
+  if (!share) return null; // completion accrual not run yet (it will include the extra) or not a commission job
+  const parse = (m) => { if (typeof m === 'string') { try { return JSON.parse(m); } catch { return {}; } } return m || {}; };
+  const shareMeta = parse(share.meta);
+  const { BookingExtra } = require('../models');
+  const extraIds = (await BookingExtra.findAll({ where: { booking_id: booking.id, status: 'paid' }, attributes: ['id'] })).map((e) => e.id);
+  const tops = extraIds.length ? await GardenerEarning.findAll({
+    where: { gardener_id: gid, entry_type: 'job_share', source_type: 'booking_extra', source_id: { [Op.in]: extraIds } },
+  }) : [];
+  const accrued = (Number(shareMeta.booking_cost_paise) || 0) + tops.reduce((s, r) => s + (Number(parse(r.meta).booking_cost_paise) || 0), 0);
+  const diff = bookingValues(booking).booking_cost_paise - accrued;
+  if (diff <= 0) return null;
+  const pct = Number(shareMeta.pct) || 0;
+  const amount = Math.round(diff * pct / 100);
+  if (amount <= 0) return null;
+  const cfg = await getPolicy();
+  const doneAt = istMoment(booking.completed_at) || nowIST();
+  const period = await openPeriod(gid, doneAt.format('YYYY-MM'));
+  const ref = booking.booking_number || `#${booking.id}`;
+  const row = await accrue({
+    gardener_id: gid, period, entry_type: 'job_share', amount_paise: amount,
+    source_type: 'booking_extra', source_id: extraId,
+    notes: `${pct}% of ${rupees(diff)} visit extra paid after completion (${ref})`.slice(0, 255),
+    meta: { booking_id: booking.id, booking_cost_paise: diff, pct, model: shareMeta.model || 'COMMISSION' },
+    policy_version: cfg.version,
+  });
+  if (row) {
+    notifyGardener(gid, {
+      title: `Job pay added: ${rupees(amount)}`,
+      body: `${pct}% of ${rupees(diff)} for the extras on booking ${ref}.`,
+      type: 'success', data: { type: 'earning', screen: 'earnings', entry_type: 'job_share', booking_id: booking.id },
+    });
+  }
+  return row;
+}
+
 // ─── Model C: successful day / partial day / overtime claim / milestone ──────
 // Replace the day line for one attendance while it is not on a statement.
 async function setDayLine(gid, att, period, type, amount, notes, cfg) {
@@ -754,7 +800,7 @@ async function dayBasedSummary(gid, period) {
 }
 
 module.exports = {
-  accrueForCompletedBooking, accrueAttendanceDay, evaluateDay, sweepAttendance, overrideDay,
+  accrueForCompletedBooking, accrueForPaidExtra, accrueAttendanceDay, evaluateDay, sweepAttendance, overrideDay,
   generateStatements, markStatementPaid, addAdjustment, dayBasedSummary,
   payableDays, workSpan, bookingValues, modelOn, openPeriod, accrue, istMoment, compostRateFor,
   currentPeriod, GROUPS, LABELS,

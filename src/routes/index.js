@@ -338,8 +338,20 @@ router.put('/bookings/status',
 );
 router.post('/bookings/rate',     authenticate, authorize('customer'), validate(V.booking.rate),           bookingCtrl.rateBooking);
 
-// Customer raises a time-extension addon (30-min block at zone-configured price)
-router.post('/bookings/:id/time-addon', authenticate, authorize('customer'), bookingCtrl.requestTimeAddon);
+// Legacy unpaid time add-on — 410 UPDATE_REQUIRED (extra time is now a paid visit extra).
+router.post('/bookings/:id/time-addon', authenticate, bookingCtrl.requestTimeAddon);
+
+// ── VISIT EXTRAS: extra plants / extra time paid during a one-time visit ─────
+const visitExtrasCtrl = require('../controllers/visitExtras.controller');
+router.get('/bookings/:id/extras/options', authenticate, visitExtrasCtrl.options);
+router.post('/bookings/:id/extras/quote', authenticate, visitExtrasCtrl.quote);
+router.get('/bookings/:id/extras', authenticate, visitExtrasCtrl.list);
+router.post('/bookings/:id/extras', authenticate, authorize('customer'), visitExtrasCtrl.create);
+router.post('/bookings/:id/extras/:extraId/pay', authenticate, authorize('customer'), visitExtrasCtrl.pay);
+router.post('/bookings/:id/extras/:extraId/decline', authenticate, authorize('customer'), visitExtrasCtrl.decline);
+router.post('/bookings/:id/extras/:extraId/cancel', authenticate, authorize('customer'), visitExtrasCtrl.cancel);
+router.post('/gardener/jobs/:bookingId/extras/request', authenticate, authorize('gardener'), visitExtrasCtrl.gardenerRequest);
+router.get('/gardener/jobs/:bookingId/extras', authenticate, authorize('gardener'), visitExtrasCtrl.gardenerList);
 router.get('/bookings/:id/time-addons', authenticate, bookingCtrl.getTimeAddons);
 router.post('/bookings/cancel',   authenticate,                         validate(V.booking.cancel),         bookingCtrl.cancelBooking);
 router.get('/bookings/gardener/jobs', authenticate, authorize('gardener'), bookingCtrl.getGardenerJobs);

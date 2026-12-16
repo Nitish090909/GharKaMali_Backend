@@ -214,6 +214,16 @@ cron.schedule('* * * * *', async () => {
   }
 });
 
+// ── Visit extras — every minute ─────────────────────────────────────────────
+// Unpaid extras expire after 30 minutes; a gardener's request also when the
+// visit closes (reads also expire lazily). Idempotent conditional flips.
+cron.schedule('* * * * *', async () => {
+  try {
+    const n = await require('./visitExtras.service').expireStale();
+    if (n) console.log(`[CRON] Visit extras: ${n} expired`);
+  } catch (err) { console.error('[CRON] Visit extras expiry error:', err.message); }
+});
+
 // ── Gardener earnings & payout cycle (Policy v1.1) — all IST-anchored ────────
 // Nightly sweep: (re)evaluate yesterday's + today's day-based days — successful
 // / partial day lines, milestone, overtime claims, missing check-outs (idempotent).

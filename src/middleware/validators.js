@@ -287,10 +287,11 @@ const product = {
 const payment = {
   walletTopup: [amount('amount', { min: 1, max: 100000 })],
   razorpayOrder: [
-    enumIn('type', ['booking', 'subscription', 'order', 'wallet_topup'], { optional: true }),
+    enumIn('type', ['booking', 'subscription', 'order', 'wallet_topup', 'booking_extra'], { optional: true }),
     body('fulfill').optional({ values: 'falsy' }).isArray({ max: 50 }),
     amount('amount', { min: 1, max: 1000000, optional: true }),
     intInRange('booking_id', { min: 1, optional: true }),
+    intInRange('booking_extra_id', { min: 1, optional: true }),
     intInRange('subscription_id', { min: 1, optional: true }),
     intInRange('order_id', { min: 1, optional: true }),
     intInRange('geofence_id', { min: 1, optional: true }),
