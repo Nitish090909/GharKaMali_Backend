@@ -351,6 +351,16 @@ const STATEMENTS = [
   // sync(); its payments use their own type so they are never mistaken for the
   // booking's own payment (cancel / refund / reports). Keep the list COMPLETE.
   "ALTER TABLE payments MODIFY COLUMN type ENUM('booking','subscription','refund','wallet_topup','order','booking_extra') NOT NULL",
+  // Banners: app / website placement, tap target, website crops, uncropped originals.
+  'ALTER TABLE banners ADD COLUMN web_image_url VARCHAR(500) NULL',
+  'ALTER TABLE banners ADD COLUMN mobile_image_url VARCHAR(500) NULL',
+  'ALTER TABLE banners ADD COLUMN web_original_url VARCHAR(500) NULL',
+  'ALTER TABLE banners ADD COLUMN mobile_original_url VARCHAR(500) NULL',
+  'ALTER TABLE banners ADD COLUMN cta_text VARCHAR(40) NULL',
+  'ALTER TABLE banners ADD COLUMN original_url VARCHAR(500) NULL',
+  "ALTER TABLE banners ADD COLUMN placement VARCHAR(10) NOT NULL DEFAULT 'app'",
+  "ALTER TABLE banners ADD COLUMN link_type VARCHAR(20) NOT NULL DEFAULT 'page'",
+  "ALTER TABLE banners ADD COLUMN link_value VARCHAR(500) NULL DEFAULT 'book'",
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

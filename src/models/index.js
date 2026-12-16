@@ -1253,11 +1253,22 @@ const Tagline = sequelize.define('Tagline', {
   display_order: { type: DataTypes.INTEGER, defaultValue: 0 }
 }, { tableName: 'taglines', underscored: true });
 
-// ─── BANNER (advertisement images on the app home screen) ────────────────────
+// ─── BANNER (promotions on the app home screen and the website homepage) ─────
 const Banner = sequelize.define('Banner', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   title: { type: DataTypes.STRING(200) },
-  image_url: { type: DataTypes.STRING(500), allowNull: false },
+  image_url: { type: DataTypes.STRING(500), allowNull: false }, // cropped to 12:5
+  web_image_url: { type: DataTypes.STRING(500) },    // website hero on computers, 16:9
+  mobile_image_url: { type: DataTypes.STRING(500) }, // website hero on phones, 9:16
+  original_url: { type: DataTypes.STRING(500) }, // uncropped upload, for re-cropping
+  web_original_url: { type: DataTypes.STRING(500) },    // set when that crop uses its own photo
+  mobile_original_url: { type: DataTypes.STRING(500) },
+  cta_text: { type: DataTypes.STRING(40) }, // website hero button; empty = named after the link
+  placement: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'app' }, // app | website | both
+  // Tap target — see banner.controller. The default is what every banner did
+  // before links existed: open the one-time booking.
+  link_type: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'page' },
+  link_value: { type: DataTypes.STRING(500), defaultValue: 'book' },
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true },
   display_order: { type: DataTypes.INTEGER, defaultValue: 0 }
 }, { tableName: 'banners', underscored: true });

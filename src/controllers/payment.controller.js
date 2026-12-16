@@ -117,9 +117,13 @@ exports.checkServiceability = async (req, res) => {
 // Get all payments (Admin)
 exports.getAllPayments = async (req, res) => {
   try {
-    const { page = 1, limit = 20, status } = req.query;
+    const { page = 1, limit = 20, status, search } = req.query;
     const where = { ...dateRangeWhere(req.query) };
     if (status) where.status = status;
+    if (search) {
+      const { Op } = require('sequelize');
+      where[Op.or] = ['txn_id', 'transaction_id', '$user.name$', '$user.phone$'].map((c) => ({ [c]: { [Op.like]: `%${search}%` } }));
+    }
 
     const { count, rows } = await Payment.findAndCountAll({
       where,

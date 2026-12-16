@@ -1340,10 +1340,15 @@ exports.getAdminOrders = async (req, res) => {
     if (geofence_id) where.geofence_id = geofence_id;
 
     if (search) {
+      // Looked up first: '$customer.name$' can't be used here, because paging with
+      // order items puts the WHERE in a subquery that has no customer join.
+      const customers = await User.findAll({
+        where: { [Op.or]: [{ name: { [Op.like]: `%${search}%` } }, { phone: { [Op.like]: `%${search}%` } }] },
+        attributes: ['id'], raw: true,
+      });
       const searchConditions = [
         { order_number: { [Op.like]: `%${search}%` } },
-        { '$customer.name$': { [Op.like]: `%${search}%` } },
-        { '$customer.phone$': { [Op.like]: `%${search}%` } }
+        { customer_id: { [Op.in]: customers.map((c) => c.id) } },
       ];
       // Only search by ID if it's a reasonably small positive integer
       const searchId = parseInt(search);
@@ -1360,7 +1365,7 @@ exports.getAdminOrders = async (req, res) => {
           [
             literal(`(
               SELECT COUNT(*) FROM orders AS o2 
-              WHERE o2.customer_id = Order.customer_id AND o2.id <= Order.id
+              WHERE o2.customer_id = \`Order\`.customer_id AND o2.id <= \`Order\`.id
             )`),
             'order_sequence'
           ]

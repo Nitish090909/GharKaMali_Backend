@@ -992,11 +992,14 @@ router.put('/admin/shop/orders/:id/status', authenticate, authorize('admin', 'su
 // ─── TAGLINES ────────────────────────────────────────────────────────────────
 router.get('/taglines', taglineCtrl.getActiveTaglines);
 
-// ─── APP BANNERS (home-screen advertisements) ────────────────────────────────
-router.get('/banners', bannerCtrl.getActiveBanners); // public: the app polls this
+// ─── BANNERS (app home screen + website hero) ────────────────────────────────
+const bannerFiles = uploadBanner.fields(bannerCtrl.FILE_FIELDS.map((name) => ({ name, maxCount: 1 })));
+router.get('/banners', bannerCtrl.getActiveBanners); // public: ?platform=app|website
 router.get('/admin/banners', authenticate, authorize('admin'), bannerCtrl.getAdminBanners);
-router.post('/admin/banners', authenticate, authorize('admin'), uploadBanner.single('image'), bannerCtrl.createBanner);
-router.put('/admin/banners/:id', authenticate, authorize('admin'), uploadBanner.single('image'), bannerCtrl.updateBanner);
+router.get('/admin/banners/link-options', authenticate, authorize('admin'), bannerCtrl.getLinkOptions);
+router.get('/admin/banners/:id/photo', authenticate, authorize('admin'), bannerCtrl.getPhoto);
+router.post('/admin/banners', authenticate, authorize('admin'), bannerFiles, bannerCtrl.createBanner);
+router.put('/admin/banners/:id', authenticate, authorize('admin'), bannerFiles, bannerCtrl.updateBanner);
 router.delete('/admin/banners/:id', authenticate, authorize('admin'), bannerCtrl.deleteBanner);
 
 // ─── FAQS ────────────────────────────────────────────────────────────────────
@@ -3185,38 +3188,10 @@ router.put('/admin/reviews/:id', authenticate, authorize('admin'), async (req, r
 // ── ADMIN GLOBAL SEARCH ───────────────────────────────────────────────────────
 router.get('/admin/search', authenticate, authorize('admin', 'supervisor'), async (req, res) => {
   try {
-    const { User, Booking, Order } = require('../models');
-    const { Op } = require('sequelize');
-    const { q } = req.query;
-    if (!q || q.length < 2) return res.status(400).json({ success: false, message: 'Search query must be at least 2 characters' });
-
-    const searchTerm = `%${q}%`;
-    // Each result group is limited to what the caller may view: supervisors get
-    // their team / in-scope bookings & customers and no shop orders; panel roles
-    // get only the groups whose module they can view.
-    const sc = await scope.supervisorScope(req);
-    const matrix = await rbac.getMatrix();
-    const may = (m) => rbac.can(req.user, m, 'view', matrix);
-    const none = Promise.resolve([]);
-    const custWhere = { role: 'customer', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }, { email: { [Op.like]: searchTerm } }] };
-    const gardWhere = { role: 'gardener', [Op.or]: [{ name: { [Op.like]: searchTerm } }, { phone: { [Op.like]: searchTerm } }] };
-    const bookWhere = { booking_number: { [Op.like]: searchTerm } };
-    if (sc) {
-      custWhere.id = { [Op.in]: [...(await scope.customerIds(sc)), 0] };
-      gardWhere.id = { [Op.in]: [...sc.gardenerIds, 0] };
-      bookWhere[Op.and] = [scope.bookingWhere(sc)];
-    }
-    const [customers, gardeners, bookings, orders] = await Promise.all([
-      may('customers') ? User.findAll({ where: custWhere, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }) : none,
-      may('staff') ? User.findAll({ where: gardWhere, attributes: ['id', 'name', 'phone', 'city'], limit: 5 }) : none,
-      may('bookings') ? Booking.findAll({ where: bookWhere, attributes: ['id', 'booking_number', 'status', 'scheduled_date'], limit: 5 }) : none,
-      (!sc && may('shop')) ? Order.findAll({ where: { [Op.or]: [{ order_number: { [Op.like]: searchTerm } }] }, attributes: ['id', 'order_number', 'status', 'total_amount'], limit: 5 }) : none,
-    ]);
-
-    res.json({
-      success: true,
-      data: { customers, gardeners, bookings, orders, total: customers.length + gardeners.length + bookings.length + orders.length }
-    });
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) return res.status(400).json({ success: false, message: 'Search query must be at least 2 characters' });
+    const groups = await require('../services/globalSearch.service').search(req, q);
+    res.json({ success: true, data: { groups, total: groups.reduce((n, g) => n + g.items.length, 0) } });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
