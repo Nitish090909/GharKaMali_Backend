@@ -89,11 +89,22 @@ exports.myReferrals = handle(async (req, res) => {
     include: [{ model: User, as: 'referred', attributes: ['id', 'name'] }],
     order: [['created_at', 'DESC']],
   });
+  // Bonus amounts come from the live policy (policy v1.1 §7), so the app shows
+  // what the gardener will earn per referral; `program` is additive (old app
+  // builds read only `data`).
+  const f = (await require('../services/gardenerPolicy.service').getPolicy()).fees;
+  const m1 = f.referral_month1_paise, m6 = f.referral_month6_paise;
   res.json({
     success: true,
+    program: {
+      month1_paise: m1, month6_paise: m6, total_paise: m1 + m6,
+      m1_days: f.referral_m1_days, m6_months: f.referral_m6_months, window_months: f.referral_window_months,
+    },
     data: rows.map((r) => ({
       id: r.id, referred: r.referred, status: r.status, joined: r.referred_joined_at, first_job_date: r.first_job_date,
       successful_months: (r.successful_months || []).length, m1_paid: !!r.m1_paid_at, m6_paid: !!r.m6_paid_at,
+      month1_paise: m1, month6_paise: m6,
+      earned_paise: (r.m1_paid_at ? m1 : 0) + (r.m6_paid_at ? m6 : 0),
     })),
   });
 });

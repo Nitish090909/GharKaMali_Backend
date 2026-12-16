@@ -19,7 +19,8 @@ const isTestPhone = (phone) => {
   if (process.env.TEST_LOGIN_DISABLED === 'true') return false;
   const phones = (process.env.TEST_LOGIN_PHONES || '9999999999,9333333333')
     .split(',').map((x) => x.trim()).filter(Boolean);
-  return phones.includes(String(phone));
+  // Demo gardener accounts (one per engagement model) always use the test OTP.
+  return phones.includes(String(phone)) || require('../services/demoAccounts.service').DEMO_PHONES.includes(String(phone));
 };
 const isTestLogin = (phone, otp) => isTestPhone(phone) && String(otp) === TEST_OTP();
 

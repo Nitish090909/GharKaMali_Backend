@@ -182,6 +182,8 @@ sequelize.authenticate()
       if (n) console.log(`[leads] backfilled assigned_to_id on ${n} lead(s)`);
     } catch (e) { console.error('[leads] assigned_to_id backfill failed (continuing):', e.message); }
   })
+  .then(() => require('./services/demoAccounts.service').ensureDemoGardeners()
+    .catch(err => console.error('⚠️  demo gardener setup failed (continuing anyway):', err.message)))
   .then(() => require('./services/privateFiles.service').migrateLegacy()
     // ID proofs / KYC documents → private storage (nginx serves /uploads publicly).
     .catch(err => console.error('⚠️  private file migration failed (continuing anyway):', err.message)))
