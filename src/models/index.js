@@ -1260,6 +1260,7 @@ const Banner = sequelize.define('Banner', {
   image_url: { type: DataTypes.STRING(500), allowNull: false }, // cropped to 12:5
   web_image_url: { type: DataTypes.STRING(500) },    // website hero on computers, 16:9
   mobile_image_url: { type: DataTypes.STRING(500) }, // website hero on phones, 9:16
+  poster_url: { type: DataTypes.STRING(500) }, // ready-made design with its own text, 3:2: the app shows it whole
   original_url: { type: DataTypes.STRING(500) }, // uncropped upload, for re-cropping
   web_original_url: { type: DataTypes.STRING(500) },    // set when that crop uses its own photo
   mobile_original_url: { type: DataTypes.STRING(500) },
@@ -1268,7 +1269,7 @@ const Banner = sequelize.define('Banner', {
   // Tap target — see banner.controller. The default is what every banner did
   // before links existed: open the one-time booking.
   link_type: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'page' },
-  link_value: { type: DataTypes.STRING(500), defaultValue: 'book' },
+  link_value: { type: DataTypes.STRING(2000), defaultValue: 'book' },
   is_active: { type: DataTypes.BOOLEAN, defaultValue: true },
   display_order: { type: DataTypes.INTEGER, defaultValue: 0 }
 }, { tableName: 'banners', underscored: true });

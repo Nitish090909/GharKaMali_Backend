@@ -2,6 +2,8 @@
 // background of the website's homepage hero. Admins manage them from the panel;
 // the app and the website read GET /banners. The panel crops one photo to each
 // shape: image 12:5 (app), web_image 16:9 and mobile_image 9:16 (website).
+// In the app a ready-made design (poster, 3:2) is shown whole instead; its `image` is the
+// same design padded to 12:5 for app versions that don't know posters.
 const path = require('path');
 const { Op } = require('sequelize');
 const { Banner, Product, ProductCategory } = require('../models');
@@ -14,7 +16,7 @@ const BASE_URL = () => process.env.BASE_URL || 'http://localhost:3000';
 //   page      a key of PAGES
 //   service   a service slug (opens its booking / details)
 //   product   product id          category  product category id
-//   url       any https address
+//   url       any https address; https://wa.me/<number>?text=… is a WhatsApp chat
 // PAGES keys are mapped to screens in GKM lib/data/banner_link.dart and to
 // paths in the website's src/lib/bannerLink.ts — add a key in all three.
 const PAGES = {
@@ -42,7 +44,7 @@ const badRequest = (message) => Object.assign(new Error(message), { status: 400 
 const fail = (res, err) => res.status(err.status || 500).json({ success: false, message: err.message });
 // Each upload field is stored in the column `<field>_url`. The *original ones
 // are uncropped photos, kept so the panel can crop again.
-const FILE_FIELDS = ['image', 'original', 'web_image', 'web_original', 'mobile_image', 'mobile_original'];
+const FILE_FIELDS = ['image', 'original', 'web_image', 'web_original', 'mobile_image', 'mobile_original', 'poster'];
 exports.FILE_FIELDS = FILE_FIELDS;
 const fileUrls = (req) => Object.fromEntries(FILE_FIELDS.filter((f) => req.files?.[f]?.[0])
   .map((f) => [`${f}_url`, `${BASE_URL()}/uploads/banners/${req.files[f][0].filename}`]));
@@ -58,7 +60,8 @@ async function cleanLink(type, rawValue) {
     case 'url': {
       let ok = false;
       try { ok = new URL(value).protocol === 'https:'; } catch { /* not a URL */ }
-      if (!ok || value.length > 500) throw badRequest('Enter a full web address starting with https://');
+      if (!ok) throw badRequest('Enter a full web address starting with https://');
+      if (value.length > 2000) throw badRequest('This link or WhatsApp message is too long. Please shorten it.');
       break;
     }
     default: throw badRequest('Unknown banner link type');
@@ -70,6 +73,7 @@ async function cleanLink(type, rawValue) {
 async function readBody(body) {
   const data = {};
   if (body.title !== undefined) data.title = String(body.title).trim() || null;
+  if (body.is_poster === 'false') data.poster_url = null; // back to a plain photo
   if (body.cta_text !== undefined) data.cta_text = String(body.cta_text).trim().slice(0, 40) || null;
   if (body.display_order !== undefined) data.display_order = Number(body.display_order) || 0;
   if (body.is_active !== undefined) data.is_active = body.is_active !== 'false' && body.is_active !== false;
@@ -93,7 +97,8 @@ async function withLinks(rows) {
     const b = row.toJSON();
     const target = b.link_type === 'product' ? products.get(b.link_value)
       : b.link_type === 'category' ? categories.get(b.link_value) : null;
-    b.link_name = target?.name ?? (b.link_type === 'page' ? PAGES[b.link_value] : b.link_type === 'service' ? SERVICES[b.link_value] : null) ?? null;
+    b.link_name = target?.name ?? (b.link_type === 'page' ? PAGES[b.link_value] : b.link_type === 'service' ? SERVICES[b.link_value]
+      : b.link_type === 'url' && b.link_value?.startsWith('https://wa.me/') ? 'WhatsApp' : null) ?? null;
     if (b.link_type === 'category') b.link_slug = target?.slug || null;
     b.link_missing = ['product', 'category'].includes(b.link_type) && !target;
     return b;
@@ -148,7 +153,7 @@ exports.createBanner = async (req, res) => {
   try {
     const files = fileUrls(req);
     // Website-only banners have no app crop; image_url is never empty.
-    files.image_url ||= files.web_image_url;
+    files.image_url ||= files.web_image_url || files.poster_url;
     if (!files.image_url) throw badRequest('Please upload a banner image');
     const item = await Banner.create({ ...(await readBody(req.body)), ...files });
     res.status(201).json({ success: true, data: item });
