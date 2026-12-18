@@ -849,7 +849,12 @@ const PlantIdentification = sequelize.define('PlantIdentification', {
   sunlight_requirement: { type: DataTypes.STRING(100) },
   confidence_score: { type: DataTypes.DECIMAL(5, 2) },
   raw_response: { type: DataTypes.JSON },
-  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } }
+  geofence_id: { type: DataTypes.INTEGER, references: { model: 'geofences', key: 'id' } },
+  // 'identify' (species lookup) or 'diagnose' (leaf disease scan)
+  scan_type: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'identify' },
+  disease_name: { type: DataTypes.STRING(200) },
+  // healthy | diseased | uncertain | not_a_leaf
+  health_status: { type: DataTypes.STRING(20) }
 }, { tableName: 'plant_identifications' });
 
 // ─── BLOG ─────────────────────────────────────────────────────────────────────

@@ -1,0 +1,6 @@
+{
+ "lab_val_acc": 0.997708786802612,
+ "lab_val_acc_crop_given": 0.9978233474624814,
+ "field_test_acc": 0.7161016949152542,
+ "field_test_acc_crop_given": 0.8135593220338984
+}

@@ -52,10 +52,51 @@ exports.identifyPlant = async (req, res) => {
   }
 };
 
+// ── LEAF DISEASE SCANNER ──────────────────────────────────────────────────────
+exports.getDiagnoseCrops = (req, res) => {
+  res.json({ success: true, data: require('../services/plantDisease.service').supportedCrops() });
+};
+
+exports.diagnosePlant = async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'Please upload a photo of the leaf' });
+    let result;
+    try {
+      result = await require('../services/plantDisease.service').diagnose(req.file.path, { crop: req.body.crop });
+    } catch (err) {
+      console.error('[plant diagnose]', err);
+      return res.status(503).json({ success: false, message: 'Leaf scanner is not available right now. Please try again later.' });
+    }
+
+    const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
+    const health_status = result.status === 'not_a_leaf' ? 'not_a_leaf'
+      : result.status === 'uncertain' ? 'uncertain'
+      : result.is_healthy ? 'healthy' : 'diseased';
+    const record = await PlantIdentification.create({
+      user_id: req.user.id,
+      geofence_id: req.body.geofence_id || null,
+      image_url: `${baseUrl}/uploads/plants/${req.file.filename}`,
+      scan_type: 'diagnose',
+      plant_name: result.crop?.name || 'Unknown plant',
+      disease_name: result.disease || null,
+      health_status,
+      description: result.symptoms || result.message || null,
+      care_instructions: result.treatment ? { treatment: result.treatment, prevention: result.prevention } : null,
+      confidence_score: result.confidence ?? null,
+      raw_response: result,
+    });
+    res.json({ success: true, data: { id: record.id, image_url: record.image_url, created_at: record.created_at, ...result } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 exports.getMyPlantHistory = async (req, res) => {
   try {
+    const where = { user_id: req.user.id };
+    if (req.query.type === 'diagnose' || req.query.type === 'identify') where.scan_type = req.query.type;
     const history = await PlantIdentification.findAll({
-      where: { user_id: req.user.id },
+      where,
       order: [['created_at', 'DESC']],
       limit: 20
     });

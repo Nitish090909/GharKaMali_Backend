@@ -364,6 +364,10 @@ const STATEMENTS = [
   // Ready-made designs are shown whole; WhatsApp links carry a whole message.
   'ALTER TABLE banners ADD COLUMN poster_url VARCHAR(500) NULL',
   "ALTER TABLE banners MODIFY COLUMN link_value VARCHAR(2000) NULL DEFAULT 'book'",
+  // Leaf disease scanner (POST /plants/diagnose): what was found on the leaf.
+  "ALTER TABLE plant_identifications ADD COLUMN scan_type VARCHAR(20) NOT NULL DEFAULT 'identify'",
+  'ALTER TABLE plant_identifications ADD COLUMN disease_name VARCHAR(200) NULL',
+  'ALTER TABLE plant_identifications ADD COLUMN health_status VARCHAR(20) NULL',
 ];
 
 const IGNORABLE = new Set(['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME', 'ER_CANT_DROP_FIELD_OR_KEY']);

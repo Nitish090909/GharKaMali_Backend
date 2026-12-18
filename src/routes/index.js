@@ -415,6 +415,9 @@ router.post('/contact', validate(V.contact.create), async (req, res) => {
 // ── PLANTOPEDIA ───────────────────────────────────────────────────────────────
 router.post('/plants/identify', authenticate, uploadPlant.single('image'), contentCtrl.identifyPlant);
 router.get('/plants/history', authenticate, contentCtrl.getMyPlantHistory);
+// Leaf disease scanner: photo of a leaf (+ optional crop key) -> diagnosis
+router.get('/plants/crops', contentCtrl.getDiagnoseCrops);
+router.post('/plants/diagnose', authenticate, uploadPlant.single('image'), contentCtrl.diagnosePlant);
 
 // ── BLOGS ─────────────────────────────────────────────────────────────────────
 router.get('/blogs', contentCtrl.getBlogs);
